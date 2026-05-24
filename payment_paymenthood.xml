@@ -1,0 +1,143 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<extension type="plugin" group="j2commerce" method="upgrade">
+    <name>J2Commerce - PaymentHood</name>
+    <author>Paymenthood</author>
+    <creationDate>2026-05-23</creationDate>
+    <copyright>(C) 2024-2026 Paymenthood</copyright>
+    <license>GNU General Public License version 2 or later; see LICENSE.txt</license>
+    <authorEmail>support@paymenthood.io</authorEmail>
+    <authorUrl>https://www.paymenthood.io</authorUrl>
+    <version>1.0.0</version>
+    <description>PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_XML_DESCRIPTION</description>
+
+    <namespace path="src">J2Commerce\Plugin\J2Commerce\PaymentPaymenthood</namespace>
+
+    <files>
+        <filename plugin="payment_paymenthood">payment_paymenthood.php</filename>
+        <filename>script.php</filename>
+        <folder>src</folder>
+        <folder>services</folder>
+        <folder>tmpl</folder>
+        <folder>language</folder>
+        <folder>media</folder>
+        <folder>images</folder>
+    </files>
+
+    <languages>
+        <language tag="en-GB">language/en-GB/plg_j2commerce_payment_paymenthood.ini</language>
+        <language tag="en-GB">language/en-GB/plg_j2commerce_payment_paymenthood.sys.ini</language>
+    </languages>
+
+    <media destination="plg_j2commerce_payment_paymenthood" folder="media">
+        <folder>css</folder>
+        <folder>js</folder>
+    </media>
+
+    <config>
+        <fields name="params"
+                addfieldprefix="J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Field">
+
+            <fieldset name="basic" label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_FIELDSET_BASIC">
+
+                <field name="display_name"
+                       type="text"
+                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISPLAY_NAME_LABEL"
+                       description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISPLAY_NAME_DESC"
+                       default="PaymentHood" />
+
+                <!-- Hidden credentials saved by the OAuth callback -->
+                <field name="license_id"             type="hidden" default="" />
+                <field name="sandbox_app_id"         type="hidden" default="" />
+                <field name="sandbox_token"          type="hidden" default="" />
+                <field name="sandbox_webhook_secret" type="hidden" default="" />
+                <field name="live_app_id"            type="hidden" default="" />
+                <field name="live_token"             type="hidden" default="" />
+                <field name="live_webhook_secret"    type="hidden" default="" />
+
+                <field name="sandbox"
+                       type="radio"
+                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_SANDBOX_LABEL"
+                       description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_SANDBOX_DESC"
+                       default="1"
+                       class="btn-group btn-group-yesno"
+                       layout="joomla.form.field.radio.switcher">
+                    <option value="1">JYES</option>
+                    <option value="0">JNO</option>
+                </field>
+
+                <field name="setup_button"
+                       type="Setupbutton"
+                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_GATEWAYS_LABEL"
+                       description="" />
+
+                <field name="providers_overview"
+                       type="Providers"
+                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_SUPPORTED_GATEWAYS_LABEL"
+                       hiddenLabel="true"
+                       description="" />
+
+                <field name="payment_status_success"
+                       type="J2storeorderstatus"
+                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_SUCCESS_LABEL"
+                       description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_SUCCESS_DESC"
+                       default="4" />
+
+                <field name="payment_status_pending"
+                       type="J2storeorderstatus"
+                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_PENDING_LABEL"
+                       description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_PENDING_DESC"
+                       default="1" />
+
+                <field name="payment_status_failed"
+                       type="J2storeorderstatus"
+                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_FAILED_LABEL"
+                       description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_FAILED_DESC"
+                       default="11" />
+
+                <field name="payment_status_cancelled"
+                       type="J2storeorderstatus"
+                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_CANCELLED_LABEL"
+                       description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_CANCELLED_DESC"
+                       default="9" />
+
+                <field name="payment_status_disputed"
+                       type="J2storeorderstatus"
+                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_DISPUTED_LABEL"
+                       description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_DISPUTED_DESC"
+                       default="11" />
+
+                <field name="payment_status_refunded"
+                       type="J2storeorderstatus"
+                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_REFUNDED_LABEL"
+                       description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_REFUNDED_DESC"
+                       default="11" />
+
+                <field name="geozone_id"
+                       type="J2storegeozones"
+                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_GEOZONE_LABEL"
+                       description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_GEOZONE_DESC"
+                       default="0">
+                    <option value="0">JNONE</option>
+                </field>
+
+                <field name="min_subtotal"
+                       type="number"
+                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_MIN_SUBTOTAL_LABEL"
+                       description=""
+                       default="0" />
+
+                <field name="max_subtotal"
+                       type="number"
+                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_MAX_SUBTOTAL_LABEL"
+                       description=""
+                       default="-1" />
+
+                <field name="log_viewer"
+                       type="Logviewer"
+                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_LOG_LABEL"
+                       description="" />
+
+            </fieldset>
+        </fields>
+    </config>
+</extension>
