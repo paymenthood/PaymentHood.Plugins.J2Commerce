@@ -79,19 +79,32 @@ class ProvidersField extends FormField
 
     private function fetchAllProviders(): array
     {
+        $cache = null;
+
         try {
-            $cache = Factory::getCache('plg_j2commerce_payment_paymenthood', 'callback');
+            $cache = Factory::getCache('plg_j2commerce_payment_paymenthood', 'output');
             $cache->setCaching(true);
             $cache->setLifeTime(24 * 60);
 
-            $result = $cache->get(function () {
-                return $this->doFetchAllProviders();
-            }, [], 'providers_v1', false);
-
-            return is_array($result) ? $result : [];
+            $cached = $cache->get('providers_v2');
+            if (is_array($cached) && !empty($cached)) {
+                return $cached;
+            }
         } catch (\Exception $e) {
-            return $this->doFetchAllProviders();
+            $cache = null;
         }
+
+        $result = $this->doFetchAllProviders();
+
+        if (!empty($result) && $cache !== null) {
+            try {
+                $cache->store($result, 'providers_v2');
+            } catch (\Exception $e) {
+                // Cache write failures are non-fatal.
+            }
+        }
+
+        return $result;
     }
 
     private function doFetchAllProviders(): array
@@ -119,13 +132,45 @@ class ProvidersField extends FormField
             if (!is_array($provider)) {
                 continue;
             }
-            $key = (string) ($provider['provider'] ?? '');
-            if ($key !== '') {
-                $providers[$key] = $provider;
+            $key = trim((string) ($provider['provider'] ?? ''));
+            if ($key === '') {
+                continue;
             }
+
+            $iconLight = $this->sanitizeIconUri((string) ($provider['iconUri1'] ?? ''));
+            $iconDark  = $this->sanitizeIconUri((string) ($provider['iconUri2'] ?? ''));
+
+            if ($iconLight === '' && $iconDark === '') {
+                continue;
+            }
+
+            $providers[$key] = [
+                'provider' => $key,
+                'iconUri1' => $iconLight,
+                'iconUri2' => $iconDark,
+            ];
         }
 
         return $this->inlineSvgProviderIcons(array_values($providers));
+    }
+
+    private function sanitizeIconUri(string $iconUri): string
+    {
+        $iconUri = trim($iconUri);
+
+        if ($iconUri === '') {
+            return '';
+        }
+
+        if (stripos($iconUri, 'data:image/') === 0) {
+            return $iconUri;
+        }
+
+        if (stripos($iconUri, 'https://') !== 0) {
+            return '';
+        }
+
+        return filter_var($iconUri, FILTER_VALIDATE_URL) ? $iconUri : '';
     }
 
     private function inlineSvgProviderIcons(array $providers): array
@@ -147,7 +192,7 @@ class ProvidersField extends FormField
     {
         static $cache = [];
 
-        if ($iconUri === '' || stripos($iconUri, '.svg') === false) {
+        if ($iconUri === '' || stripos($iconUri, '.svg') === false || !$this->isTrustedSvgHost($iconUri)) {
             return $iconUri;
         }
         if (isset($cache[$iconUri])) {
@@ -166,6 +211,13 @@ class ProvidersField extends FormField
         }
 
         return $cache[$iconUri] = 'data:image/svg+xml;base64,' . base64_encode($svg);
+    }
+
+    private function isTrustedSvgHost(string $iconUri): bool
+    {
+        $host = strtolower((string) parse_url($iconUri, PHP_URL_HOST));
+
+        return $host === 'cdn.paymenthood.io' || str_ends_with($host, '.paymenthood.io');
     }
 
     private function log(string $message, int $priority = Log::INFO): void

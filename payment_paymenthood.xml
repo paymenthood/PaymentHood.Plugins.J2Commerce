@@ -18,6 +18,7 @@
         <folder>src</folder>
         <folder>services</folder>
         <folder>tmpl</folder>
+        <folder>layouts</folder>
         <folder>language</folder>
         <folder>media</folder>
         <folder>images</folder>
@@ -73,44 +74,43 @@
                 <field name="providers_overview"
                        type="Providers"
                        label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_SUPPORTED_GATEWAYS_LABEL"
-                       hiddenLabel="true"
-                       description="" />
+                       description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_SUPPORTED_GATEWAYS_DESC" />
 
                 <field name="payment_status_success"
                        type="J2storeorderstatus"
                        label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_SUCCESS_LABEL"
                        description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_SUCCESS_DESC"
-                       default="4" />
+                       default="1" />
 
                 <field name="payment_status_pending"
                        type="J2storeorderstatus"
                        label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_PENDING_LABEL"
                        description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_PENDING_DESC"
-                       default="1" />
+                       default="4" />
 
                 <field name="payment_status_failed"
                        type="J2storeorderstatus"
                        label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_FAILED_LABEL"
                        description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_FAILED_DESC"
-                       default="11" />
+                       default="3" />
 
                 <field name="payment_status_cancelled"
                        type="J2storeorderstatus"
                        label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_CANCELLED_LABEL"
                        description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_CANCELLED_DESC"
-                       default="9" />
+                       default="6" />
 
                 <field name="payment_status_disputed"
                        type="J2storeorderstatus"
                        label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_DISPUTED_LABEL"
                        description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_DISPUTED_DESC"
-                       default="11" />
+                       default="3" />
 
                 <field name="payment_status_refunded"
                        type="J2storeorderstatus"
                        label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_REFUNDED_LABEL"
                        description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_REFUNDED_DESC"
-                       default="11" />
+                       default="2" />
 
                 <field name="geozone_id"
                        type="J2storegeozones"

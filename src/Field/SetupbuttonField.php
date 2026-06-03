@@ -20,6 +20,7 @@ use Joomla\CMS\Http\HttpFactory;
 use Joomla\CMS\Language\Text;
 use Joomla\CMS\Layout\FileLayout;
 use Joomla\CMS\Log\Log;
+use Joomla\CMS\Session\Session;
 use Joomla\CMS\Uri\Uri;
 
 class SetupbuttonField extends FormField
@@ -50,7 +51,10 @@ class SetupbuttonField extends FormField
         $activationError   = '';
 
         if ($licenseId !== '' && $authorizationCode !== '' && $extensionId > 0) {
-            if (!$this->isAlreadyActivated($extensionId, $licenseId)) {
+            if (!Session::checkToken('get')) {
+                $activationError = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_ACTIVATION_CSRF_ERROR');
+                $this->log('Activation: CSRF token mismatch on plugin settings callback.', Log::WARNING);
+            } elseif (!$this->isAlreadyActivated($extensionId, $licenseId)) {
                 [$isError, $message] = $this->processActivation($extensionId, $licenseId, $authorizationCode);
                 if ($isError) {
                     $activationError = $message;
@@ -79,7 +83,8 @@ class SetupbuttonField extends FormField
         $isConnected      = $sandboxConnected || $liveConnected;
 
         $returnUrl = Uri::base()
-            . 'index.php?option=com_plugins&view=plugin&layout=edit&extension_id=' . $extensionId;
+            . 'index.php?option=com_plugins&view=plugin&layout=edit&extension_id=' . $extensionId
+            . '&' . Session::getFormToken() . '=1';
 
         $setupUrl = Paymenthood::PANEL_URL
             . '/auth/signin?returnUrl=' . urlencode($returnUrl)
@@ -138,27 +143,7 @@ class SetupbuttonField extends FormField
 
     private function getAppStatus(string $appId, string $token): array
     {
-        static $reqCache = [];
-
-        if (array_key_exists($appId, $reqCache)) {
-            return $reqCache[$appId];
-        }
-
-        $default  = ['isSetupCompleted' => false];
-        $cacheKey = 'app_status_' . md5($appId);
-
-        // Try Joomla persistent cache first (5-minute TTL).
-        try {
-            $jCache = Factory::getCache('plg_j2commerce_payment_paymenthood', 'output');
-            $jCache->setCaching(true);
-            $jCache->setLifeTime(5);
-            $cached = $jCache->get($cacheKey);
-            if (is_array($cached)) {
-                return $reqCache[$appId] = $cached;
-            }
-        } catch (\Exception $e) {
-            $jCache = null;
-        }
+        $default = ['isSetupCompleted' => false];
 
         $apiUrl = rtrim(Paymenthood::PAYMENT_APP_API_URL, '/') . '/api/apps/' . urlencode($appId);
 
@@ -169,32 +154,22 @@ class SetupbuttonField extends FormField
                 3
             );
         } catch (\RuntimeException $e) {
-            return $reqCache[$appId] = $default;
+            return $default;
         }
 
         if ($response->code !== 200) {
-            return $reqCache[$appId] = $default;
+            return $default;
         }
 
         $data = json_decode((string) $response->body, true);
 
         if (!is_array($data)) {
-            return $reqCache[$appId] = $default;
+            return $default;
         }
 
-        $result = [
+        return [
             'isSetupCompleted' => !empty($data['isConnectFirstGateway']),
         ];
-
-        if (isset($jCache)) {
-            try {
-                $jCache->store($result, $cacheKey);
-            } catch (\Exception $e) {
-                // cache write failure is non-fatal
-            }
-        }
-
-        return $reqCache[$appId] = $result;
     }
 
     private function isAlreadyActivated(int $extensionId, string $licenseId): bool
@@ -383,8 +358,8 @@ class SetupbuttonField extends FormField
         }
 
         $document = Factory::getApplication()->getDocument();
-        $document->addStyleSheet(Uri::root() . self::STYLESHEET_PATH);
-        $document->addScript(Uri::root() . self::SCRIPT_PATH);
+        $document->addStyleSheet(Uri::root() . self::STYLESHEET_PATH . '?v=1.0.0');
+        $document->addScript(Uri::root() . self::SCRIPT_PATH . '?v=1.0.0');
         $loaded = true;
     }
 

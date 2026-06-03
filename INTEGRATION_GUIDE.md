@@ -127,16 +127,16 @@ Define these once in your integration and reference them everywhere:
 
 ```php
 // PHP constants example
-const PANEL_URL           = 'https://black-cliff-07cabf01e.7.azurestaticapps.net';
-const PAYMENT_APP_API_URL = 'https://payment-app-service-stage-eje7arhbe0crhpcu.westeurope-01.azurewebsites.net';
-const PAYMENT_API_URL     = 'https://payment-service-stage-baauhwa0ghbjdzc7.westeurope-01.azurewebsites.net';
+const PANEL_URL           = 'https://console.paymenthood.com';
+const PAYMENT_APP_API_URL = 'https://appapi.paymenthood.com';
+const PAYMENT_API_URL     = 'https://api.paymenthood.com';
 ```
 
 | Constant               | URL                                                                                  | Purpose                                              |
 |------------------------|--------------------------------------------------------------------------------------|------------------------------------------------------|
-| `PANEL_URL`            | `https://black-cliff-07cabf01e.7.azurestaticapps.net`                               | Merchant sign-in, OAuth redirect, app deep-links     |
-| `PAYMENT_APP_API_URL`  | `https://payment-app-service-stage-eje7arhbe0crhpcu.westeurope-01.azurewebsites.net` | License API, app management, providers, checkout methods |
-| `PAYMENT_API_URL`      | `https://payment-service-stage-baauhwa0ghbjdzc7.westeurope-01.azurewebsites.net`     | Create hosted payment sessions                       |
+| `PANEL_URL`            | `https://console.paymenthood.com`                               | Merchant sign-in, OAuth redirect, app deep-links     |
+| `PAYMENT_APP_API_URL`  | `https://appapi.paymenthood.com` | License API, app management, providers, checkout methods |
+| `PAYMENT_API_URL`      | `https://api.paymenthood.com`     | Create hosted payment sessions                       |
 
 > These are **stage / pre-production** URLs. Swap in production URLs when going live.
 
@@ -236,7 +236,7 @@ GET {PANEL_URL}/auth/signin
 
 **Full example:**
 ```
-https://black-cliff-07cabf01e.7.azurestaticapps.net/auth/signin
+https://conosle.paymenthood.com/auth/signin
   ?returnUrl=https%3A%2F%2Fyour-store.com%2Fadmin%2Fplugins%2Fedit%3Fid%3D42
   &grantAuthorization=true
 ```
@@ -391,7 +391,7 @@ Exchange the short-lived `authorizationCode` for persistent app credentials.
 
 ```bash
 curl -X GET \
-  "https://payment-app-service-stage-eje7arhbe0crhpcu.westeurope-01.azurewebsites.net/api/licenses/{licenseId}" \
+  "https://appapi.paymenthood.com/api/licenses/{licenseId}" \
   -H "Accept: text/plain" \
   -H "Authorization: Bearer {authorizationCode}"
 ```
@@ -424,7 +424,7 @@ Check if the merchant has connected at least one payment gateway.
 
 ```bash
 curl -X GET \
-  "https://payment-app-service-stage-eje7arhbe0crhpcu.westeurope-01.azurewebsites.net/api/apps/{appId}" \
+  "https://appapi.paymenthood.com/api/apps/{appId}" \
   -H "Accept: application/json" \
   -H "Authorization: Bearer {appToken}"
 ```
@@ -445,7 +445,7 @@ Tell Paymenthood which `Authorization` header to send when it POSTs webhooks to 
 
 ```bash
 curl -X PATCH \
-  "https://payment-app-service-stage-eje7arhbe0crhpcu.westeurope-01.azurewebsites.net/api/apps/{appId}" \
+  "https://appapi.paymenthood.com/api/apps/{appId}" \
   -H "Accept: text/plain" \
   -H "Content-Type: application/json" \
   -H "Authorization: Bearer {appToken}" \
@@ -466,7 +466,7 @@ Used in: **admin gateway cards**, **frontend checkout icon strip**, **frontend p
 
 ```bash
 curl -X GET \
-  "https://payment-app-service-stage-eje7arhbe0crhpcu.westeurope-01.azurewebsites.net/api/apps/{appId}/payment-profiles/payment-checkout-methods" \
+  "https://appapi.paymenthood.com/api/apps/{appId}/payment-profiles/payment-checkout-methods" \
   -H "Accept: text/plain" \
   -H "Authorization: Bearer {appToken}"
 ```
@@ -509,11 +509,13 @@ curl -X GET \
 
 Fetch all providers available across the entire platform.  
 **Public endpoint — no authentication required.**  
-Cache this response for up to 24 hours.
+Cache successful, non-empty responses for up to 24 hours.
+
+> Do **not** let a transient timeout or empty result poison the admin UI for the full cache lifetime. If the cached value is empty, retry a live fetch and render the section's empty-state text instead of leaving the area blank.
 
 ```bash
 curl -X GET \
-  "https://payment-app-service-stage-eje7arhbe0crhpcu.westeurope-01.azurewebsites.net/api/apps/providers" \
+  "https://appapi.paymenthood.com/api/apps/providers" \
   -H "Accept: application/json"
 ```
 
@@ -541,7 +543,7 @@ Create a hosted payment session. Returns a `redirectUrl` to send the buyer to.
 
 ```bash
 curl -X POST \
-  "https://payment-service-stage-baauhwa0ghbjdzc7.westeurope-01.azurewebsites.net/api/apps/{appId}/payments/hosted-page" \
+  "https://api.paymenthood.com/api/apps/{appId}/payments/hosted-page" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json" \
   -H "Authorization: Bearer {appToken}" \
@@ -624,7 +626,7 @@ Retrieve an existing payment session by your order reference ID. Useful to check
 
 ```bash
 curl -X GET \
-  "https://payment-service-stage.arthurcraftlab.com/api/apps/{appId}/payments/referenceId:{orderId}" \
+  "https://api.paymenthood.com/api/apps/{appId}/payments/referenceId:{orderId}" \
   -H "Authorization: Bearer {token}" \
   -H "Content-Type: application/json"
 ```
@@ -719,10 +721,6 @@ Where `{setupUrl}` is:
 
 ### 7.3 Gateway Status Cards HTML (Sandbox + Live)
 
-> **Mutual exclusion rule:** The connect card (section 7.2) and the gateway status cards (this section) are **mutually exclusive**. Never render both at the same time.
-> - When `isConnected = false` → render **only** the connect card (section 7.2). Hide / do not render the gateway apps wrapper.
-> - When `isConnected = true` → render **only** the gateway status cards. Hide / do not render the connect card.
-
 **State: Connected**
 
 Render two side-by-side cards — one for sandbox, one for live:
@@ -789,7 +787,7 @@ Render two side-by-side cards — one for sandbox, one for live:
 **App panel deeplink:**
 ```
 {PANEL_URL}/{appId}/gateways
-e.g. https://black-cliff-07cabf01e.7.azurestaticapps.net/abc-123/gateways
+e.g. https://conosle.paymenthood.com/abc-123/gateways
 ```
 
 ---
@@ -806,7 +804,9 @@ Always render this section. Wrap it in `.ph-connected-only` only if your platfor
   ph-providers-grid   → 5-column CSS grid of provider icons
   ph-provider-item    → each cell (flex centering, min-height)
   ph-provider-art     → the <img> (constrained height, object-fit: contain)
+  ph-providers-empty  → empty-state paragraph when no providers are available
 -->
+<!-- if providers exist -->
 <div class="ph-providers-card">
     <div class="ph-providers-grid">
 
@@ -828,6 +828,11 @@ Always render this section. Wrap it in `.ph-connected-only` only if your platfor
 
     </div>
 </div>
+
+<!-- else -->
+<div class="ph-providers-card">
+  <p class="ph-providers-empty">No supported gateways are connected yet.</p>
+</div>
 ```
 
 **Icon field mapping:**
@@ -837,7 +842,7 @@ Always render this section. Wrap it in `.ph-connected-only` only if your platfor
 | `iconUri1` | Coloured icon — default `src`, used on **light backgrounds** |
 | `iconUri2` | White/mono icon — used on **dark backgrounds** (JS swaps `src` at runtime) |
 
-> Only render items where at least one of `iconUri1` / `iconUri2` is a non-empty string.
+> Only render items where at least one of `iconUri1` / `iconUri2` is a non-empty string. If the filtered list is empty, still render the outer card with the empty-state message so the merchant sees a clear status instead of a blank gap.
 
 #### SVG MIME type caveat
 

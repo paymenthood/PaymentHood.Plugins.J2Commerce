@@ -12,18 +12,81 @@ document.addEventListener('DOMContentLoaded', function () {
         return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
     };
 
+    var releaseSkeleton = function (element) {
+        if (element) {
+            element.classList.remove('ph-is-loading');
+        }
+    };
+
+    var whenImageSettles = function (image, callback) {
+        var done = false;
+        var finish = function () {
+            if (done) {
+                return;
+            }
+
+            done = true;
+            callback();
+        };
+
+        if (!image) {
+            finish();
+            return;
+        }
+
+        if (image.complete && image.currentSrc) {
+            finish();
+            return;
+        }
+
+        image.addEventListener('load', finish, { once: true });
+        image.addEventListener('error', finish, { once: true });
+    };
+
+    var initThemeLogos = function () {
+        // Logo visibility is now handled by CSS (ph-logo-lt / ph-logo-dk).
+        // This function only needs to release the disconnected-card skeleton
+        // once the visible logo image has settled (loaded or errored).
+        document.querySelectorAll('.ph-card-disconnected').forEach(function (card) {
+            // Find whichever logo is currently visible (not display:none).
+            var logos = card.querySelectorAll('.ph-logo-lt, .ph-logo-dk');
+            var visible = null;
+            logos.forEach(function (img) {
+                if (window.getComputedStyle(img).display !== 'none') {
+                    visible = img;
+                }
+            });
+            whenImageSettles(visible || logos[0] || null, function () {
+                releaseSkeleton(card);
+            });
+        });
+    };
+
     var initProviderImages = function () {
         var useDark = isDarkTheme();
+        var pendingProviders = 0;
+        var providerCard = document.querySelector('.ph-providers-card');
+
+        var finishProvider = function (item) {
+            releaseSkeleton(item);
+            pendingProviders -= 1;
+
+            if (pendingProviders <= 0) {
+                releaseSkeleton(providerCard);
+            }
+        };
 
         document.querySelectorAll('.ph-provider-art').forEach(function (image) {
             var lightSrc = image.dataset.lightSrc || '';
             var darkSrc = image.dataset.darkSrc || '';
             var preferredSrc = useDark ? (darkSrc || lightSrc) : (lightSrc || darkSrc);
             var fallbackSrc = useDark ? (lightSrc || '') : (darkSrc || '');
+            var item = image.closest('.ph-provider-item');
+
+            pendingProviders += 1;
 
             if (preferredSrc) {
                 image.style.display = '';
-                var item = image.closest('.ph-provider-item');
 
                 if (item) {
                     item.style.display = '';
@@ -34,8 +97,18 @@ document.addEventListener('DOMContentLoaded', function () {
                 if (image.getAttribute('src') !== preferredSrc) {
                     image.setAttribute('src', preferredSrc);
                 }
+
+                whenImageSettles(image, function () {
+                    finishProvider(item);
+                });
+            } else {
+                finishProvider(item);
             }
         });
+
+        if (pendingProviders === 0) {
+            releaseSkeleton(providerCard);
+        }
     };
 
     // ── Responsive grid column sync ────────────────────────────────────────
@@ -174,9 +247,16 @@ document.addEventListener('DOMContentLoaded', function () {
     };
 
     initCardRows();
+    initThemeLogos();
     initProviderImages();
     fixSvgImages();
     syncProviderGrid();
+
+    window.requestAnimationFrame(function () {
+        document.querySelectorAll('.ph-gateway-card.ph-is-loading').forEach(function (card) {
+            releaseSkeleton(card);
+        });
+    });
 
     window.addEventListener('resize', syncProviderGrid);
 
