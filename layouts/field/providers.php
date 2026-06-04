@@ -14,11 +14,10 @@ $providers = is_array($displayData['providers'] ?? null) ? $displayData['provide
 $emptyText = htmlspecialchars((string) ($displayData['emptyText'] ?? ''), ENT_QUOTES, 'UTF-8');
 ?>
 <style>
-@keyframes ph-skeleton-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
 .ph-provider-item.ph-is-loading{position:relative}
 .ph-provider-item.ph-is-loading .ph-provider-art{opacity:0}
-.ph-provider-item.ph-is-loading::before{content:'';position:absolute;inset:10px 8px;border-radius:10px;background:linear-gradient(#e2e8f0 0 0) 0 0/100% 100% no-repeat,linear-gradient(90deg,rgba(255,255,255,0) 0%,rgba(255,255,255,.72) 50%,rgba(255,255,255,0) 100%) 0 0/200% 100% no-repeat;animation:ph-skeleton-shimmer 1.15s ease-in-out infinite}
-[data-bs-theme="dark"] .ph-provider-item.ph-is-loading::before,.joomla-color-scheme-dark .ph-provider-item.ph-is-loading::before{background:linear-gradient(#334155 0 0) 0 0/100% 100% no-repeat,linear-gradient(90deg,rgba(15,23,42,0) 0%,rgba(148,163,184,.24) 50%,rgba(15,23,42,0) 100%) 0 0/200% 100% no-repeat}
+.ph-provider-item.ph-is-loading::before{content:'';position:absolute;inset:10px 8px;border-radius:10px;background:#e2e8f0}
+[data-bs-theme="dark"] .ph-provider-item.ph-is-loading::before,.joomla-color-scheme-dark .ph-provider-item.ph-is-loading::before{background:#334155}
 .ph-providers-card.ph-is-loading .ph-providers-grid{opacity:1}
 </style>
 <!--

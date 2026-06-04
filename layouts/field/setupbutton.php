@@ -20,6 +20,7 @@ $connectText       = (string) ($text['connect'] ?? 'Connect');
 $manageText        = (string) ($text['manage'] ?? 'Manage Gateways');
 $setupText         = (string) ($text['setup'] ?? 'Complete Setup');
 $connectedText     = (string) ($text['connected'] ?? 'Connected');
+$connectedHeader   = (string) ($text['connectedHeader'] ?? 'PaymentHood is connected.');
 $notConnectedText  = (string) ($text['notConnected'] ?? 'Not connected');
 $setupRequiredText = (string) ($text['setupRequired'] ?? 'Setup required');
 $sandboxText       = (string) ($text['sandbox'] ?? 'Sandbox');
@@ -94,7 +95,7 @@ $logoDarkEscaped  = htmlspecialchars($logoDark, ENT_QUOTES, 'UTF-8');
             <img src="<?= $logoLightEscaped; ?>" alt="Paymenthood" class="ph-logo ph-logo-lt" loading="eager" decoding="async">
             <img src="<?= $logoDarkEscaped; ?>" alt="Paymenthood" class="ph-logo ph-logo-dk" loading="eager" decoding="async">
         </div>
-        <span class="ph-card-connected-title">Paymenthood</span>
+        <span class="ph-card-connected-title"><?= htmlspecialchars($connectedHeader, ENT_QUOTES, 'UTF-8'); ?></span>
     </div>
     <div class="card-body ph-card-connected-body">
 <div class="ph-gateway-apps">
@@ -169,19 +170,31 @@ $logoDarkEscaped  = htmlspecialchars($logoDark, ENT_QUOTES, 'UTF-8');
 <script>
 (function(){
     var rel=function(el){if(el)el.classList.remove('ph-is-loading');};
+    var visibleLogo=function(card){
+        var logos=card.querySelectorAll('.ph-logo-lt,.ph-logo-dk'),vis=null;
+        logos.forEach(function(img){if(window.getComputedStyle(img).display!=='none')vis=img;});
+        return vis||logos[0]||null;
+    };
     var settle=function(img,cb){
         if(!img){cb();return;}
         if(img.complete&&img.currentSrc){cb();return;}
         img.addEventListener('load',cb,{once:true});
         img.addEventListener('error',cb,{once:true});
     };
+    // Disconnected "Connect" card — release once its header logo settles.
     document.querySelectorAll('.ph-card-disconnected').forEach(function(card){
-        var logos=card.querySelectorAll('.ph-logo-lt,.ph-logo-dk'),vis=null;
-        logos.forEach(function(img){if(window.getComputedStyle(img).display!=='none')vis=img;});
-        settle(vis||logos[0]||null,function(){rel(card);});
+        settle(visibleLogo(card),function(){rel(card);});
     });
-    window.requestAnimationFrame(function(){
-        document.querySelectorAll('.ph-gateway-card.ph-is-loading').forEach(function(c){rel(c);});
+    // Connected card — release the Sandbox/Live gateway cards (incl. the
+    // Complete Setup button) once the header logo settles, so they get a real
+    // skeleton instead of flashing for one frame. The timeout is a safety net
+    // in case the image load/error events never fire (cached/blocked images).
+    document.querySelectorAll('.ph-card-connected').forEach(function(card){
+        var release=function(){
+            card.querySelectorAll('.ph-gateway-card.ph-is-loading').forEach(rel);
+        };
+        settle(visibleLogo(card),release);
+        window.setTimeout(release,2500);
     });
 }());
 </script>

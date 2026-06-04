@@ -33,6 +33,8 @@
    - 7.6 [Admin CSS — providers.css](#76-admin-css--providerscss)
    - 7.7 [Admin JS — setupbutton.js](#77-admin-js--setupbuttonjs)
    - 7.8 [Porting to Other Platforms (j2Commerce, WooCommerce, etc.)](#78-porting-to-other-platforms-j2commerce-woocommerce-etc)
+   - 7.9 [Skeleton Loading States (Admin Cards)](#79-skeleton-loading-states-admin-cards)
+   - 7.10 [Admin Order Detail — "View in Console" Deep-link](#710-admin-order-detail--view-in-console-deep-link)
 8. [Frontend (Client Area) — Checkout Flow](#8-frontend-client-area--checkout-flow)
    - 8.1 [Step 1 — Signal platform to proceed to payment](#81-step-1--signal-platform-to-proceed-to-payment)
    - 8.2 [Step 2 — Render the Payment Card (Deferred Payment Creation)](#82-step-2--render-the-payment-card-deferred-payment-creation)
@@ -40,6 +42,7 @@
    - 8.3 [Step 3 — Render the Payment Card](#83-step-3--render-the-payment-card)
    - 8.4 [Payment Card HTML Structure](#84-payment-card-html-structure)
    - 8.5 [Payment Card Inline CSS](#85-payment-card-inline-css)
+   - 8.5a [Deferred Provider Tiles (Skeleton Loading)](#85a-deferred-provider-tiles-skeleton-loading)
    - 8.6 [Provider Icon Strip (Checkout Payment List)](#86-provider-icon-strip-checkout-payment-list)
    - 8.7 [Localhost Warning Banner](#87-localhost-warning-banner)
    - 8.8 [Sandbox Badge](#88-sandbox-badge)
@@ -60,6 +63,7 @@
     - 11.1 [AppInactiveException (HTTP 400)](#111-appinactiveexception-http-400)
     - 11.2 [Payment Already Used (HTTP 400)](#112-payment-already-used-http-400)
     - 11.3 [Empty Checkout Methods](#113-empty-checkout-methods)
+    - 11.4 [Hosted-Page Creation Failure — Friendly Error Card](#114-hosted-page-creation-failure--friendly-error-card)
 12. [Amount Calculation](#12-amount-calculation)
 13. [Hosted Payment Request — Full Payload Reference](#13-hosted-payment-request--full-payload-reference)
 14. [Provider Icon Handling](#14-provider-icon-handling)
@@ -68,6 +72,7 @@
 17. [Admin Area vs. Frontend — Separation of Concerns](#17-admin-area-vs-frontend--separation-of-concerns)
 18. [Language Strings Reference](#18-language-strings-reference)
 19. [Integration Checklist for Any Platform](#19-integration-checklist-for-any-platform)
+20. [Source File Encoding & Copy-Paste Safety](#20-source-file-encoding--copy-paste-safety)
 
 ---
 
@@ -1083,6 +1088,9 @@ Covers the Sandbox/Live gateway cards (connected state) and the Supported Gatewa
 /* ══════════════════════════════════════════════════
    Sandbox / Live gateway card
    ══════════════════════════════════════════════════ */
+/* Flat, static cards — no shadow, gradient, hover lift, or transition.
+   (A richer card with shadows/gradients/hover is also fine; this reference
+   implementation uses a flat style for a calm admin look.) */
 .ph-gateway-card {
     position: relative;
     display: flex;
@@ -1090,20 +1098,8 @@ Covers the Sandbox/Live gateway cards (connected state) and the Supported Gatewa
     min-height: 220px;
     border: 1px solid #e2e8f0;
     border-radius: 18px;
-    background: linear-gradient(180deg, #ffffff 0%, #f8fbff 100%);
-    box-shadow: 0 18px 34px rgba(15, 23, 42, 0.08);
-    transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
-}
-.ph-gateway-card::after {
-    content: '';
-    position: absolute;
-    inset: 0;
-    pointer-events: none;
-    background: radial-gradient(circle at top right, rgba(255,255,255,0.9), transparent 42%);
-}
-.ph-gateway-card:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 22px 42px rgba(15, 23, 42, 0.12);
+    background: #ffffff;
+    box-shadow: none;
 }
 
 /* Left accent bar */
@@ -1111,12 +1107,9 @@ Covers the Sandbox/Live gateway cards (connected state) and the Supported Gatewa
 .ph-gateway-card--sandbox .ph-gateway-card__accent { background: #f59e0b; }
 .ph-gateway-card--live    .ph-gateway-card__accent { background: #16a34a; }
 
-/* State-specific card background/border */
-.ph-gateway-card--sandbox     { border-color: #fcd34d; background: linear-gradient(180deg, #fffdf5 0%, #fff7df 100%); }
-.ph-gateway-card--live        { border-color: #86efac; background: linear-gradient(180deg, #f8fffb 0%, #ebfff3 100%); }
-.ph-gateway-card--ready       { box-shadow: 0 18px 38px rgba(22, 163, 74, 0.14); }
-.ph-gateway-card--incomplete  { box-shadow: 0 18px 38px rgba(245, 158, 11, 0.14); }
-.ph-gateway-card--disconnected{ box-shadow: 0 14px 26px rgba(100, 116, 139, 0.12); }
+/* State-specific card background/border (solid fills — no gradients/shadows) */
+.ph-gateway-card--sandbox     { border-color: #fcd34d; background: #fffdf5; }
+.ph-gateway-card--live        { border-color: #86efac; background: #f8fffb; }
 
 .ph-gateway-card__body {
     flex: 1 1 auto;
@@ -1600,6 +1593,141 @@ The `fixSvgImages()` function in `setupbutton.js` is **platform-independent** �
 
 ---
 
+### 7.9 Skeleton Loading States (Admin Cards)
+
+To avoid a flash of unstyled / half-rendered cards while the settings page paints and the header logo loads, every admin card renders with a **skeleton placeholder** that is removed by JS once its content has settled.
+
+**Which cards use it:**
+
+| Card | Skeleton released when… |
+|------|--------------------------|
+| Disconnected "Connect" card (`.ph-card-disconnected`) | its header logo image settles (load **or** error) |
+| Sandbox / Live gateway cards (`.ph-gateway-card`) — **including the Connect / Complete Setup / Manage Gateways button** | the connected-card header logo settles, with a safety timeout |
+| Provider icon tiles (`.ph-provider-item`) | each tile's icon settles |
+
+**How it works (three parts):**
+
+1. **Markup** — render the card with the `ph-is-loading` class already applied:
+   ```html
+   <div class="ph-gateway-card ph-gateway-card--sandbox ph-gateway-card--incomplete ph-is-loading">…</div>
+   ```
+
+2. **CSS** — `ph-is-loading` hides the real content and paints a shimmering placeholder. The placeholder shapes are drawn with layered `linear-gradient` backgrounds (one rectangle for the icon, two for the title/subtitle lines, one for the status pill, **one for the button**), animated by a shared keyframe:
+   ```css
+   @keyframes ph-skeleton-shimmer { 0% { background-position: 200% 0 } 100% { background-position: -200% 0 } }
+
+   .ph-gateway-card.ph-is-loading { pointer-events: none; }
+   /* Hide the real content (icon, title, status, and the action button) */
+   .ph-gateway-card.ph-is-loading .ph-gateway-card__accent,
+   .ph-gateway-card.ph-is-loading .ph-gateway-card__body > * { opacity: 0; }
+   /* Draw the shimmer placeholder — the last solid rectangle is the button */
+   .ph-gateway-card.ph-is-loading::before {
+       content: ''; position: absolute; inset: 1rem; z-index: 2; border-radius: 14px;
+       background:
+           linear-gradient(#e2e8f0 0 0) 0 0       / 42px 42px no-repeat,   /* icon   */
+           linear-gradient(#e2e8f0 0 0) 58px 4px  / 94px 14px no-repeat,   /* title  */
+           linear-gradient(#e2e8f0 0 0) 58px 24px / 160px 10px no-repeat,  /* subtitle */
+           linear-gradient(#e2e8f0 0 0) 0 86px    / 100% 42px no-repeat,   /* status */
+           linear-gradient(#e2e8f0 0 0) 0 calc(100% - 40px) / 140px 36px no-repeat, /* BUTTON */
+           linear-gradient(90deg, rgba(255,255,255,0), rgba(255,255,255,.72) 50%, rgba(255,255,255,0)) 0 0 / 200% 100% no-repeat;
+       animation: ph-skeleton-shimmer 1.15s ease-in-out infinite;
+   }
+   ```
+   Provide a dark-mode variant by swapping the placeholder colour (`#334155`) and the shimmer overlay.
+
+   > **Static (no-animation) variant:** for a calm, flat admin theme, drop the moving shimmer entirely — omit the last `linear-gradient(90deg, …)` overlay layer **and** the `animation:` line, leaving just the solid grey placeholder shapes. The loading state still prevents a content flash, with zero animation.
+
+3. **JS** — remove `ph-is-loading` once the card's content has settled. Tie the **gateway cards** (which contain the action button) to the connected-card header logo, and always add a fallback timeout so the skeleton can never get stuck if an image's `load`/`error` event never fires (cached or blocked images):
+   ```javascript
+   function whenImageSettles(img, cb) {
+       if (!img || (img.complete && img.currentSrc)) { cb(); return; }
+       img.addEventListener('load',  cb, { once: true });
+       img.addEventListener('error', cb, { once: true });
+   }
+
+   document.querySelectorAll('.ph-card-connected').forEach(function (card) {
+       var release = function () {
+           card.querySelectorAll('.ph-gateway-card.ph-is-loading')
+               .forEach(function (gc) { gc.classList.remove('ph-is-loading'); });
+       };
+       var logo = card.querySelector('.ph-logo-lt, .ph-logo-dk');
+       whenImageSettles(logo, release);
+       window.setTimeout(release, 2500); // safety net
+   });
+   ```
+
+> **Important:** do **not** release the gateway-card skeleton on `requestAnimationFrame` / immediately — it would flash for a single frame and the button would never visibly show a skeleton. Always gate it on a real "content settled" signal plus a timeout fallback.
+
+---
+
+### 7.10 Admin Order Detail — "View in Console" Deep-link
+
+On the platform's **admin order detail** page, add a button that takes the merchant straight to this order's payment in the Paymenthood console. This is a back-office convenience — it must only render for admins, and only for orders paid with Paymenthood.
+
+**Console deep-link URL:**
+```
+{PANEL_URL}/{appId}/payments/detail?appId={appId}&paymentId={paymentId}
+```
+e.g. `https://console.paymenthood.com/abc-123/payments/detail?appId=abc-123&paymentId=pay-uuid`
+
+**Getting `paymentId`:** you stored only the order reference (`referenceId`), not Paymenthood's `paymentId`. Look it up with `GET /api/apps/{appId}/payments/referenceId:{orderId}` ([Section 6.7](#67-get-apiappsappidpaymentsreferenceidorderid)) and read `paymentId` from the response.
+
+> **Do the lookup on click, not on render.** Resolve `paymentId` via a small server endpoint that the button points to, then `302`/redirect to the console URL. Fetching it while rendering every order page would add an API round-trip (and a hang if the API is slow) to a page that otherwise makes no external calls.
+
+**Where to hook it:** use whatever extension point your platform exposes on the order's payment card. J2Commerce, for example, dispatches `onJ2CommerceAfterAdminOrderPaymentButton` (and `Before…`) with the order item, collecting returned HTML — so the plugin returns an `<a>` button next to the order's other payment actions:
+
+```php
+// J2Commerce: subscribe to onJ2CommerceAfterAdminOrderPaymentButton
+public function onAfterAdminOrderPaymentButton(Event $event): void
+{
+    $order = $event->getArguments()[0] ?? null;
+    if (!is_object($order) || ($order->orderpayment_type ?? '') !== $this->_name || $this->needsSetup()) {
+        return;                       // only Paymenthood orders, only when connected
+    }
+    $orderId = (string) ($order->order_id ?? '');
+    if ($orderId === '') { return; }
+
+    // Button → plugin endpoint that looks up paymentId then redirects to the console.
+    $url = Uri::base() . 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce'
+        . '&format=raw&action=consoleredirect&order_id=' . urlencode($orderId)
+        . '&' . Session::getFormToken() . '=1';                 // CSRF token
+
+    $result   = $event->getArgument('result', []);
+    $result[] = '<a href="' . htmlspecialchars($url, ENT_QUOTES, 'UTF-8') . '"'
+        . ' target="_blank" rel="noopener noreferrer" class="btn btn-sm btn-outline-primary">'
+        . htmlspecialchars(Text::_('PLG_..._VIEW_IN_CONSOLE'), ENT_QUOTES, 'UTF-8') . '</a>';
+    $event->setArgument('result', $result);
+}
+```
+
+```php
+// The endpoint: admin-only + CSRF, look up paymentId, redirect to console.
+private function handleAjaxConsoleRedirect(): void
+{
+    if (!$app->isClient('administrator') || !Session::checkToken('get')) { /* reject */ }
+
+    $creds   = $this->getActiveCredentials();
+    $orderId = $input->getString('order_id', '');
+
+    // GET /payments/referenceId:{orderId} → paymentId
+    $paymentId = /* … fetch, read $data['paymentId'] … */;
+
+    if ($paymentId === '') { /* redirect back with a friendly error */ }
+
+    $consoleUrl = rtrim(self::PANEL_URL, '/') . '/' . urlencode($creds['app_id'])
+        . '/payments/detail?appId=' . urlencode($creds['app_id'])
+        . '&paymentId=' . urlencode($paymentId);
+
+    $this->jsRedirect($consoleUrl);
+}
+```
+
+**Security:** render the button only in the back office; gate the redirect endpoint on `isClient('administrator')` **and** a CSRF token. No secrets are exposed (the console itself requires the merchant's own login), but the endpoint should still never be reachable from the public frontend.
+
+> **Optimisation:** if you later persist `paymentId` on the order when the payment is created/confirmed, the button can link directly to the console URL with no lookup at all.
+
+---
+
 ## 8. Frontend (Client Area) — Checkout Flow
 
 Everything in this section runs on the **public** site, visible to buyers.
@@ -1977,7 +2105,122 @@ Inject this as an inline `<style>` block immediately before the card HTML:
 
 ---
 
+### 8.5a Deferred Provider Tiles (Skeleton Loading)
+
+> **Performance-critical.** Do **not** fetch the checkout methods server-side while rendering the payment card. That fetch is slow — it is one API call **plus a per-icon SVG download** to inline each provider logo (see [Section 14](#14-provider-icon-handling)). Doing it inline blocks the whole card render for several seconds, so the buyer stares at the previous page and then the card appears all at once. There is no way to show a loading state during a server-blocked render.
+
+**Instead:** render the card **immediately** with skeleton placeholder tiles, then load the real provider icons in the browser from the checkout-methods AJAX endpoint ([Section 6.4](#64-get-apiappsappidpayment-profilespayment-checkout-methods) proxy) after the card has painted.
+
+Why this is safe: the provider tiles are **purely decorative**. The "Continue to pay" button does not depend on them (it points at the AJAX Pay endpoint of [Section 8.2a](#82a-ajax-pay-endpoint--deferred-payment-creation)), so the buyer can proceed instantly even before the icons arrive.
+
+**1. Render skeleton tiles in the grid** (give the grid a stable `id`):
+```html
+<div class="ph-methods" id="ph-methods">
+    <div class="ph-method-tile ph-skeleton-tile"></div>
+    <div class="ph-method-tile ph-skeleton-tile"></div>
+    <div class="ph-method-tile ph-skeleton-tile"></div>
+    <div class="ph-method-tile ph-skeleton-tile"></div>
+</div>
+```
+
+**2. Skeleton CSS** (shimmer overlay on each placeholder tile):
+```css
+.ph-skeleton-tile { position: relative; overflow: hidden; background: #f1f5f9; border-color: #e2e8f0; }
+.ph-skeleton-tile::after {
+    content: ""; position: absolute; inset: 0;
+    background: linear-gradient(90deg, rgba(226,232,240,0) 0, rgba(148,163,184,.45) 50%, rgba(226,232,240,0) 100%);
+    background-size: 200% 100%;
+    animation: ph-skl 1.15s ease-in-out infinite;
+}
+@keyframes ph-skl { 0% { background-position: 200% 0 } 100% { background-position: -200% 0 } }
+```
+
+**3. Loader JS** — fetch the methods and replace the skeleton grid. Guard with a `dataset` flag so it runs once, and hide the grid (rather than leaving skeletons) if the gateway returns no methods.
+
+> ⚠️ **Do not put this loader in an inline `<script>` inside the card HTML.** Many platforms inject the payment card into the checkout page via AJAX `innerHTML`, and per the HTML spec **scripts inserted via `innerHTML` never execute** — the skeleton tiles would stay forever and no icon would ever load. Instead, register the loader from a **page-level script that runs at full page load** (e.g. the same hook that injects the checkout icon strip in [Section 8.6](#86-provider-icon-strip-checkout-payment-list)) and use a **`MutationObserver`** so it fires whenever the `#ph-methods` grid appears — whether the card is in the initial HTML or injected later by AJAX:
+
+```javascript
+(function () {
+    var CREDIT_CARD_SVG = '<svg ...credit-card icon...></svg>';
+
+    function fillGrid(grid) {
+        if (!grid || grid.dataset.phLoaded) { return; }
+        grid.dataset.phLoaded = '1';
+
+    var ccTile = '<div class="ph-method-tile"><span class="ph-icon ph-icon-card">' + CREDIT_CARD_SVG + '</span></div>';
+
+    fetch(CHECKOUT_METHODS_URL, { credentials: 'same-origin' })
+        .then(function (r) { return r.json(); })
+        .then(function (methods) {
+            if (!Array.isArray(methods) || !methods.length) { grid.style.display = 'none'; return; }
+            var html = '';
+            methods.forEach(function (group) {
+                if (group.checkoutMethod === 'CreditCard') { html += ccTile; return; }
+                (group.paymentCheckoutMethodItems || []).forEach(function (item) {
+                    var prov = item && item.paymentProfile && item.paymentProfile.paymentProvider;
+                    if (!prov) { return; }
+                    var u1 = prov.iconUri1 || '', u2 = prov.iconUri2 || '';
+                    var name = (prov.provider || 'Payment Provider').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+                    var safe = function (u) { return u && (u.indexOf('https://') === 0 || u.indexOf('data:image/') === 0); };
+                    if (safe(u1))      { html += '<div class="ph-method-tile"><span class="ph-icon"><img src="' + u1 + '" alt="' + name + '" class="ph-provider-logo"></span></div>'; }
+                    else if (safe(u2)) { html += '<div class="ph-method-tile"><span class="ph-icon"><span class="ph-dark-pill"><img src="' + u2 + '" alt="' + name + '" class="ph-provider-logo"></span></span></div>'; }
+                });
+            });
+            if (html === '') { grid.style.display = 'none'; return; }
+            grid.innerHTML = html;
+        })
+        .catch(function () { grid.style.display = 'none'; });
+    }
+
+    function scan() { fillGrid(document.getElementById('ph-methods')); }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', scan);
+    } else {
+        scan();
+    }
+
+    // Catch the card whenever it is injected (initial render OR later via AJAX).
+    if (window.MutationObserver) {
+        new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true });
+    }
+})();
+```
+
+> The same `https://` / `data:image/` URL guard from [Section 16](#16-security-checklist) applies before injecting any icon `src`. The empty-methods case here replaces the server-side "Service Unavailable" gate of [Section 8.9](#89-service-unavailable-state-empty-checkout-methods) — since the card now renders before the methods are known, handle the empty result on the client. The `MutationObserver` is left connected (not disconnected after the first hit) and the per-grid `dataset.phLoaded` flag prevents duplicate fetches, so a card that is removed and re-injected still gets filled.
+
+---
+
 ### 8.6 Provider Icon Strip (Checkout Payment List)
+
+There are **two** distinct visuals on the checkout payment-method list, and they are set in different places:
+
+| Visual | What it is | How to set it |
+|--------|-----------|---------------|
+| **Gateway logo** | The Paymenthood logo shown next to the method **name** ("Paymenthood") | Provide an image URL when the platform asks the plugin to advertise itself in the payment-method picker (see below) |
+| **Provider icon strip** | Small Stripe / PayPal / card icons appended after the option, fetched live | Inject the JS snippet later in this section |
+
+**Gateway logo (primary, recommended):** when your platform enumerates payment plugins, return a logo URL alongside the element + display name. Point it at the bundled logo asset and fall back to it when no custom image is configured:
+
+```php
+// e.g. inside the "get payment plugins" / "register gateway" hook
+$image = (string) $config->get('display_image', '');
+
+if ($image === '') {
+    // bundled asset shipped with the plugin (light-background variant)
+    $image = $baseUrl . 'plugins/<group>/<element>/images/logos/paymenthood-logo-light.png';
+}
+
+$plugins[] = [
+    'element' => 'payment_paymenthood',
+    'name'    => 'Paymenthood',
+    'image'   => $image,   // platform renders this as <img> next to the name
+];
+```
+
+> Use `paymenthood-logo-light.png` (dark logo) for the typically white payment list; switch to `paymenthood-logo-dark.png` if your checkout list has a dark background. If the platform renders the logo too large, constrain it with CSS (e.g. `max-height: 28px`).
+
+The rest of this section covers the optional **provider icon strip**, which is additive to the gateway logo.
 
 Many platforms render a payment method selection list before the payment page (e.g., a radio-button list). Injecting small provider icons next to the Paymenthood option improves recognition.
 
@@ -3029,43 +3272,129 @@ if (empty($methods)) {
 
 ---
 
+### 11.4 Hosted-Page Creation Failure — Friendly Error Card
+
+When `POST /payments/hosted-page` fails for any reason that is **not** recoverable (`AppInactiveException` → [11.1](#111-appinactiveexception-http-400); already-paid recovery → [11.2](#112-payment-already-used-http-400)), do **not** dump a raw error or bounce the buyer to a bare cancel page. No charge was made, so show a calm, branded error card **in the checkout area** with a one-click retry.
+
+**Flow:**
+1. The AJAX Pay endpoint ([8.2a](#82a-ajax-pay-endpoint--deferred-payment-creation)) gets `null` back from `createHostedPayment`.
+2. Redirect to your result/return handler with an error flag, e.g. `…&paction=display&order_id={id}&ph_error=create_failed`.
+3. The result handler detects the flag and renders the error card (instead of querying payment state).
+
+```php
+// result/return handler
+if ($phError === 'create_failed') {
+    // Rebuild the same signed pay URL so "Try again" re-triggers creation.
+    $retryUrl = $base . 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce'
+        . '&format=raw&action=pay&order_id=' . urlencode($orderId)
+        . '&hash=' . urlencode($this->getPayment()->generateHash($order));
+
+    return $this->renderPaymentErrorCard($retryUrl);   // branded card + retry button
+}
+```
+
+**Card guidance:**
+- Red header, clear title (e.g. *"Payment could not be started"*).
+- Reassure: *"No charge has been made to your account."*
+- A primary **Try again** button pointing at the signed retry URL, plus a hint to pick another method.
+- Keep all copy in your language/translation files, not hard-coded.
+
+> Retrying is safe: the pay endpoint reloads the order fresh and re-validates the signed hash before creating a new session. Once the amount breakdown is correct ([Section 12](#12-amount-calculation)), the common cause of this failure disappears; the card then only covers transient API/network errors.
+
+---
+
 ## 12. Amount Calculation
 
-When calculating the total to send to the hosted-page API, apply the store's currency exchange rate and round to 2 decimal places:
+> 🚨 **This is the #1 cause of `HTTP 400` on `POST /payments/hosted-page`.** The server runs a strict `ValidateAmount` check and rejects the payment if the numbers do not reconcile **exactly**. A typical failure looks like:
+> ```
+> HTTP 400 {"TypeName":"Exception","Message":"The sum of calculated items and header amount of order are not equal, sum of order items is 0, orders amount is 605.03"}
+> ```
 
-```php
-$exchangeRate = max(1.0, (float) $order->currency_exchange_rate);
+### 12.1 The validation rules you MUST satisfy
 
-// Sum line items
-$itemsTotal = 0.0;
-foreach ($order->items as $item) {
-    $itemsTotal += round((float) $item->unit_price_excl_tax * $exchangeRate, 2)
-                 * (int) $item->quantity;
-}
+The server validates the payload with logic equivalent to:
 
-// Prefer explicit order brutto total if available
-$bruttoTotal = (float) $order->total_incl_tax_in_currency;
-$finalAmount = $bruttoTotal > 0
-    ? round($bruttoTotal, 2)
-    : round($itemsTotal, 2);
+```csharp
+// (1) If totalTax is present, every item must carry a tax value
+if (Amount.TotalTax != null && Items.Any(x => x.Tax == null)) throw ...;
+
+// (2) Item taxes must sum to the header tax
+if (Amount.TotalTax != null && Amount.TotalTax != Items.Sum(x => x.Tax * x.Quantity)) throw ...;
+
+// (3) Header (total + tax) must equal the sum of the line items (amount + tax)
+var orderItemsAmount = Items.Sum(x => (x.Amount + x.Tax) * x.Quantity);
+if (Amount.Total + (Amount.TotalTax ?? 0) != orderItemsAmount) throw ...;   // <-- the error above
+
+// (4) The payment amount must equal the full header breakdown
+var orderAmount = Amount.Total + (Amount.TotalTax ?? 0) + (Amount.Shipping ?? 0)
+                + (Amount.Insurance ?? 0) + (Amount.Handling ?? 0)
+                - (Amount.Discount ?? 0) - (Amount.ShippingDiscount ?? 0);
+if (paymentAmount != orderAmount) throw ...;
 ```
 
-**For the `customerOrder.amount` breakdown:**
+In plain terms:
+
+| Rule | Must hold |
+|------|-----------|
+| 1 | If `totalTax` is set, **no** item may omit `tax`. |
+| 2 | `totalTax == Σ(item.tax × item.quantity)` |
+| 3 | `total + totalTax == Σ((item.amount + item.tax) × item.quantity)` |
+| 4 | `paymentAmount == total + totalTax + shipping + insurance + handling − discount − shippingDiscount` |
+
+Here `paymentAmount` is the **top-level** `amount` field; `total`, `totalTax`, etc. are inside `customerOrder.amount`. Note that **`total` is the NET goods subtotal (excluding tax, shipping, discount) — NOT the grand total.** Sending the grand total as `total` and also populating `shipping`/`totalTax` is the classic mistake (it breaks rule 4), and sending `items: []` while `total > 0` breaks rule 3 ("sum of order items is 0").
+
+### 12.2 Robust construction (recommended)
+
+Per-line item data often will not reconcile to the order total exactly (rounding, tax-inclusive pricing, order-level discounts). The **safest** approach that satisfies all four rules by construction is to derive a single net line item from the authoritative charge:
+
 ```php
-$discount = 0.0;
-$shipping = 0.0;
-$tax      = 0.0;
+$paymentAmount = round((float) $order->order_total, 2);   // what you actually charge
+$tax           = round((float) $order->order_tax, 2);
+$shipping      = round((float) $order->order_shipping, 2);
+$discount      = round(abs((float) $order->order_discount), 2);
 
-foreach ($order->totals as $row) {
-    $type = strtolower($row->type);
-    $val  = round((float) ($row->amount_in_currency ?: $row->amount * $exchangeRate), 2);
+// Net goods subtotal, derived so rule (4) holds exactly:
+//   paymentAmount = netSubtotal + tax + shipping - discount
+$netSubtotal = round($paymentAmount - $tax - $shipping + $discount, 2);
 
-    if (str_contains($type, 'shipping'))                 { $shipping += $val; }
-    elseif (str_contains($type, 'discount')
-         || str_contains($type, 'coupon'))               { $discount += abs($val); }
-    elseif (str_contains($type, 'tax'))                  { $tax      += $val; }
+// Safety: if a discount exceeds the goods, collapse to a single net line = the charge.
+if ($netSubtotal < 0) {
+    $netSubtotal = $paymentAmount;
+    $tax = $shipping = $discount = 0.0;
 }
+
+$amount = [
+    'total'            => $netSubtotal,
+    'handling'         => 0,
+    'insurance'        => 0,
+    'discount'         => $discount,
+    'shipping'         => $shipping,
+    'shippingDiscount' => 0,
+    'totalTax'         => $tax,
+];
+
+// ONE line item built from the same breakdown → rules (1)(2)(3) hold exactly.
+$items = [[
+    'name'        => 'Order ' . $order->order_id,
+    'description' => '',
+    'amount'      => $amount['total'],     // net subtotal
+    'quantity'    => 1,
+    'tax'         => $amount['totalTax'],  // = totalTax, so Σ(tax×qty) == totalTax
+    'sku'         => (string) $order->order_id,
+    'category'    => 'PhysicalGoods',
+]];
+
+// Top-level payment amount (the value validated against rule 4):
+$payload['amount'] = $paymentAmount;
 ```
+
+Why it always passes: rule 2 → `totalTax == tax×1`; rule 3 → `netSubtotal + tax == (netSubtotal + tax)×1`; rule 4 → `paymentAmount == netSubtotal + tax + shipping − discount` by the definition of `netSubtotal`. Because every value is rounded to 2 dp and there is only one line, there is no per-line rounding drift.
+
+> **Trade-off:** the hosted page shows one consolidated "Order #…" line rather than each product. If you need true per-line itemisation, you must make `Σ((item.amount + item.tax) × qty)` equal `total + totalTax` **to the cent** and the whole thing reconcile to `paymentAmount` — verify it in code before sending, and fall back to the single-line form above if it does not.
+
+### 12.3 Multi-currency note
+
+If your platform stores order totals in a base currency, convert **once** to the currency you send, then run the construction above on the converted values. (J2Commerce stores order totals already in the order currency, so no conversion is needed.)
 
 ---
 
@@ -3391,6 +3720,94 @@ Work through this list when building a new Paymenthood integration on any platfo
   - [ ] Idempotency: skip if already at target status
   - [ ] Store Paymenthood metadata (`ph_payment_id`, admin panel deep-link) on order record
   - [ ] Three platform calls: update status column, trigger full status change (emails), write history entry
+
+---
+
+## 20. Source File Encoding & Copy-Paste Safety
+
+> **Why this section exists:** source files for this plugin were once corrupted when an editor re-saved a UTF-8 file using a Windows code page. Every em-dash (`—`) turned into the mojibake `ΓÇö` and a UTF-8 BOM was prepended. The same trap applies to **any** platform integration, so follow the rules below.
+
+### 20.1 Always save source as UTF-8 **without** BOM
+
+Save every `.php`, `.js`, `.css`, `.xml`, and `.ini` file as **UTF-8 without a Byte Order Mark (BOM)**.
+
+A BOM (the bytes `EF BB BF`) at the very start of a **PHP** file is output *before* any `header()` call, which breaks redirects and webhooks with:
+
+```
+Warning: Cannot modify header information - headers already sent
+```
+
+This is especially dangerous in payment code, where the return-URL handler and the webhook handler both rely on being able to send headers / HTTP status codes.
+
+**Detect a BOM:**
+```bash
+# prints "ef bb bf" if a BOM is present
+head -c 3 src/Extension/Paymenthood.php | od -An -tx1
+```
+
+**Strip a BOM (and normalise to UTF-8, no BOM):**
+```bash
+# Linux/macOS
+sed -i '1s/^\xEF\xBB\xBF//' path/to/file.php
+```
+```powershell
+# Windows PowerShell — re-save without BOM
+$p = 'path\to\file.php'
+$text = [System.IO.File]::ReadAllText($p)
+[System.IO.File]::WriteAllText($p, $text, (New-Object System.Text.UTF8Encoding($false)))
+```
+
+> In VS Code, the status-bar encoding selector should read **"UTF-8"**, not "UTF-8 with BOM". Use *Save with Encoding → UTF-8* to fix a file.
+
+### 20.2 Prefer ASCII characters in code comments and string literals
+
+To stay immune to code-page mishaps, avoid non-ASCII punctuation inside `.php` / `.js` source — particularly in comments and log messages:
+
+| Avoid (non-ASCII) | Use instead (ASCII) |
+|-------------------|---------------------|
+| `—` em-dash, `–` en-dash | `-` hyphen-minus |
+| `“ ” ‘ ’` smart quotes | `" "` `' '` straight quotes |
+| `…` ellipsis | `...` three dots |
+| `→` arrow | `->` or the word "to" |
+| `×` `÷` `©` `°` | `x` `/` `(c)` `deg` |
+
+Reserve real Unicode for **user-facing** strings, and put those in the language `.ini` files (see [Section 18](#18-language-strings-reference)) — not hard-coded in PHP/JS source.
+
+### 20.3 What the mojibake looks like
+
+If you ever see these byte-sequences in a "UTF-8" file, it was decoded with the wrong code page (CP437/CP1252) and must be repaired:
+
+| Mojibake | Original character |
+|----------|--------------------|
+| `ΓÇö` | `—` em-dash (U+2014) |
+| `ΓÇô` | `–` en-dash (U+2013) |
+| `ΓÇ£` / `ΓÇ¥` | `“` / `”` smart double quotes |
+| `ΓÇÖ` | `’` right single quote |
+| `â€"` / `â€™` | em-dash / right single quote (CP1252 variant) |
+
+**Repair** by replacing the mojibake with the correct ASCII (or UTF-8) character and re-saving as UTF-8 without BOM. Then confirm none remain:
+```bash
+grep -nP "Γ|Ç|â€" src/                 # should return nothing
+```
+
+### 20.4 Optional: enforce it in the repo
+
+Add an `.editorconfig` at the project root so editors agree on encoding automatically:
+
+```ini
+root = true
+
+[*]
+charset = utf-8
+end_of_line = lf
+insert_final_newline = true
+trim_trailing_whitespace = true
+
+[*.{php,js,css,xml,ini}]
+charset = utf-8
+```
+
+> Note: `charset = utf-8` in EditorConfig means **UTF-8 without BOM**; `utf-8-bom` is a separate value you should *not* use for PHP files.
 
 ---
 

@@ -252,10 +252,27 @@ document.addEventListener('DOMContentLoaded', function () {
     fixSvgImages();
     syncProviderGrid();
 
-    window.requestAnimationFrame(function () {
-        document.querySelectorAll('.ph-gateway-card.ph-is-loading').forEach(function (card) {
-            releaseSkeleton(card);
+    // Release the Sandbox/Live gateway cards (including the Complete Setup
+    // button) once the connected-card header logo settles, matching the
+    // disconnected card's skeleton behaviour. The timeout is a safety net in
+    // case the image load/error events never fire (cached/blocked images).
+    document.querySelectorAll('.ph-card-connected').forEach(function (card) {
+        var release = function () {
+            card.querySelectorAll('.ph-gateway-card.ph-is-loading').forEach(function (gatewayCard) {
+                releaseSkeleton(gatewayCard);
+            });
+        };
+
+        var logos = card.querySelectorAll('.ph-logo-lt, .ph-logo-dk');
+        var visible = null;
+        logos.forEach(function (img) {
+            if (window.getComputedStyle(img).display !== 'none') {
+                visible = img;
+            }
         });
+
+        whenImageSettles(visible || logos[0] || null, release);
+        window.setTimeout(release, 2500);
     });
 
     window.addEventListener('resize', syncProviderGrid);

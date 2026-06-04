@@ -2,7 +2,7 @@
 /**
  * Paymenthood Payment Plugin for J2Commerce 6.x.
  *
- * Joomla 4 / 5 / 6 — namespace: J2Commerce\Plugin\J2Commerce\PaymentPaymenthood
+ * Joomla 4 / 5 / 6 - namespace: J2Commerce\Plugin\J2Commerce\PaymentPaymenthood
  *               class: Paymenthood (\J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Extension\Paymenthood)
  *
  * Plugin group : j2commerce
@@ -10,15 +10,15 @@
  *
  * J2Commerce events handled
  * -------------------------
- * onJ2CommerceAcceptSubscriptionPayment  – returns false (no subscriptions)
- * onJ2CommerceCalculateFees              – no-op
- * onJ2CommerceGetPaymentOptions          – geozone + subtotal gate
- * onJ2CommerceGetPaymentPlugins          – advertise this plugin in the picker
- * onJ2CommercePrePayment                 – render the Paymenthood payment card
- * onJ2CommercePostPayment                – dispatch on paction (display/process/cancel/callback)
- * onJ2CommerceProcessWebhook             – server-to-server IPN handler
- * onAjaxPaymenthood                      – OAuth callback / checkout-methods JSON / pay-now redirect
- * onBeforeRender                         – inject the small provider-icon strip on the checkout page
+ * onJ2CommerceAcceptSubscriptionPayment  - returns false (no subscriptions)
+ * onJ2CommerceCalculateFees              - no-op
+ * onJ2CommerceGetPaymentOptions          - geozone + subtotal gate
+ * onJ2CommerceGetPaymentPlugins          - advertise this plugin in the picker
+ * onJ2CommercePrePayment                 - render the Paymenthood payment card
+ * onJ2CommercePostPayment                - dispatch on paction (display/process/cancel/callback)
+ * onJ2CommerceProcessWebhook             - server-to-server IPN handler
+ * onAjaxPaymenthood                      - OAuth callback / checkout-methods JSON / pay-now redirect
+ * onBeforeRender                         - inject the small provider-icon strip on the checkout page
  */
 
 declare(strict_types=1);
@@ -57,7 +57,7 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
 
     protected $_type = 'j2commerce';
 
-    /** Single source of truth for Paymenthood service URLs — also referenced by Field classes. */
+    /** Single source of truth for Paymenthood service URLs - also referenced by Field classes. */
     public const PANEL_URL           = 'https://console.paymenthood.com';
     public const PAYMENT_APP_API_URL = 'https://appapi.paymenthood.com';
     public const PAYMENT_API_URL     = 'https://api.paymenthood.com';
@@ -93,6 +93,7 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
             'onJ2CommercePrePayment'                => 'onPrePayment',
             'onJ2CommercePostPayment'               => 'onPostPayment',
             'onJ2CommerceProcessWebhook'            => 'onProcessWebhook',
+            'onJ2CommerceAfterAdminOrderPaymentButton' => 'onAfterAdminOrderPaymentButton',
             'onAjaxPaymenthood'                     => 'onAjaxPaymenthood',
             'onBeforeRender'                        => 'onBeforeRender',
         ];
@@ -147,11 +148,19 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
 
     public function onGetPaymentPlugins(Event $event): void
     {
+        // Logo shown next to the method name in the checkout payment list.
+        // Falls back to the bundled Paymenthood logo when no custom image is set.
+        $image = (string) $this->params->get('display_image', '');
+
+        if ($image === '') {
+            $image = Uri::root() . 'plugins/j2commerce/payment_paymenthood/images/logos/paymenthood-logo-light.png';
+        }
+
         $result   = $event->getArgument('result', []);
         $result[] = [
             'element' => $this->_name,
             'name'    => Text::_($this->params->get('display_name', 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD')),
-            'image'   => $this->params->get('display_image', ''),
+            'image'   => $image,
         ];
         $event->setArgument('result', $result);
     }
@@ -198,6 +207,50 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
         $this->handleWebhook();
     }
 
+    /**
+     * Admin order detail: add a "View in Paymenthood" button to the payment card.
+     * J2Commerce dispatches this with the order item; we append HTML to 'result'.
+     * The button links to a plugin endpoint that looks up the Paymenthood payment
+     * id on demand and redirects to the console (so the order view itself never
+     * blocks on an API call).
+     */
+    public function onAfterAdminOrderPaymentButton(Event $event): void
+    {
+        $order = $event->getArguments()[0] ?? null;
+
+        if (!is_object($order) || ($order->orderpayment_type ?? '') !== $this->_name) {
+            return;
+        }
+
+        if ($this->needsSetup()) {
+            return;
+        }
+
+        $orderId = (string) ($order->order_id ?? '');
+
+        if ($orderId === '') {
+            return;
+        }
+
+        $url = Uri::base()
+            . 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce&format=raw'
+            . '&action=consoleredirect&order_id=' . urlencode($orderId)
+            . '&' . Session::getFormToken() . '=1';
+
+        $label = htmlspecialchars(
+            Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_VIEW_IN_CONSOLE'),
+            ENT_QUOTES,
+            'UTF-8'
+        );
+
+        $result   = $event->getArgument('result', []);
+        $result[] = '<a href="' . htmlspecialchars($url, ENT_QUOTES, 'UTF-8') . '"'
+            . ' target="_blank" rel="noopener noreferrer"'
+            . ' class="btn btn-sm btn-outline-primary rounded-1">'
+            . '<span class="icon-out-2" aria-hidden="true"></span> ' . $label . '</a>';
+        $event->setArgument('result', $result);
+    }
+
     // -----------------------------------------------------------------------
     // Pre / Post payment
     // -----------------------------------------------------------------------
@@ -227,22 +280,29 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
             $amount = (float) ($order->order_total ?? 0);
         }
 
-        $creds            = $this->getActiveCredentials();
-        $checkoutMethods  = $this->fetchCheckoutMethods($creds['app_id'], $creds['token']);
-
         $payUrl = Uri::base()
             . 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce&format=raw'
             . '&action=pay&order_id=' . urlencode($orderId);
+
+        // The provider tiles are decorative and slow to build server-side (one
+        // API call plus a per-icon SVG download to inline them). Fetching them
+        // here would block the whole #ph-card render for several seconds. Instead
+        // we render the card instantly with skeleton tiles and let the browser
+        // load the real icons from this endpoint afterwards.
+        $methodsAjaxUrl = Uri::base()
+            . 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce&format=raw'
+            . '&action=checkoutmethods';
 
         $hash = $this->getPayment()->generateHash($order);
 
         $vars       = new \stdClass();
         $vars->html = $this->buildPaymentMethodSelectionForm(
-            $checkoutMethods,
+            [],
             $payUrl . '&hash=' . urlencode($hash),
             $amount,
             $currency,
-            $orderId
+            $orderId,
+            $methodsAjaxUrl
         );
 
         return $this->renderLayout('prepayment', $vars);
@@ -254,11 +314,11 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
         $paction = $app->getInput()->getString('paction');
 
         return match ($paction) {
-            'display'  => $this->postPaymentDisplay(),
-            'callback' => $this->postPaymentCallback(),
-            'cancel'   => $this->postPaymentCancel(),
-            'process'  => $this->postPaymentDisplay(),
-            default    => $this->postPaymentError(),
+            '', 'display' => $this->postPaymentDisplay(),
+            'callback'    => $this->postPaymentCallback(),
+            'cancel'      => $this->postPaymentCancel(),
+            'process'     => $this->postPaymentDisplay(),
+            default       => $this->postPaymentError(),
         };
     }
 
@@ -280,6 +340,18 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
             $vars->message = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_ORDER_NOT_FOUND');
 
             return $this->renderLayout('message', $vars);
+        }
+
+        if ($phError === 'create_failed') {
+            $retryUrl = Uri::base()
+                . 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce&format=raw'
+                . '&action=pay&order_id=' . urlencode($orderId)
+                . '&hash=' . urlencode($this->getPayment()->generateHash($order));
+
+            $vars               = new \stdClass();
+            $vars->service_card = $this->buildPaymentErrorCard($retryUrl);
+
+            return $this->renderLayout('postpayment', $vars);
         }
 
         $creds         = $this->getActiveCredentials();
@@ -311,7 +383,7 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
 
             $this->log('Result page: API state=' . $paymentState . ' orderId=' . $orderId . ' phPaymentId=' . $phPaymentId);
         } catch (\RuntimeException $e) {
-            $this->log('Result page: API call failed — ' . $e->getMessage(), Log::WARNING);
+            $this->log('Result page: API call failed - ' . $e->getMessage(), Log::WARNING);
         }
 
         // Best-effort terminal-only status sync (in case the webhook was missed)
@@ -331,8 +403,7 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
             $vars->currency_code,
             $vars->date,
             $paymentState,
-            $redirectUrl,
-            $phPaymentId
+            $redirectUrl
         );
         $vars->onafterpayment_text = (string) $this->params->get('onafterpayment', '');
 
@@ -343,7 +414,7 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
     {
         // J2Commerce calls this on the return URL when paction=callback.
         // Mirror display behaviour but keep a separate log entry for traceability.
-        $this->log('Return callback hit (paction=callback) — delegating to display handler.');
+        $this->log('Return callback hit (paction=callback) - delegating to display handler.');
 
         return $this->postPaymentDisplay();
     }
@@ -395,7 +466,6 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
 
     private function handleWebhook(): void
     {
-        try {
         $this->log('Webhook received.');
 
         $isSandbox     = (int) $this->params->get('sandbox', 1) === 1;
@@ -414,24 +484,32 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
 
         $receivedToken = stripos($authHeader, 'Bearer ') === 0 ? substr($authHeader, 7) : '';
 
+        // Diagnostic: always logged so mismatches are visible (helps debug proxy header-stripping)
+        $this->log(
+            'Webhook secret check: storedLen=' . strlen($webhookSecret)
+            . ' receivedLen=' . strlen($receivedToken)
+            . ' authHeaderPresent=' . ($authHeader !== '' ? 'yes' : 'NO'),
+            Log::WARNING
+        );
+
         if ($webhookSecret === '' || !hash_equals($webhookSecret, $receivedToken)) {
             http_response_code(401);
-            $this->log('Webhook rejected — invalid token.', Log::WARNING);
-            exit;
+            $this->log('Webhook rejected - invalid token.', Log::WARNING);
+            return;
         }
 
         $rawBody = file_get_contents('php://input');
         if ($rawBody === false || $rawBody === '') {
             http_response_code(400);
-            $this->log('Webhook rejected — empty body.', Log::WARNING);
-            exit;
+            $this->log('Webhook rejected - empty body.', Log::WARNING);
+            return;
         }
 
         $data = json_decode($rawBody, true);
         if (!is_array($data)) {
             http_response_code(400);
-            $this->log('Webhook rejected — invalid JSON.', Log::WARNING);
-            exit;
+            $this->log('Webhook rejected - invalid JSON.', Log::WARNING);
+            return;
         }
 
         $payload       = isset($data['payment']) && is_array($data['payment']) ? $data['payment'] : $data;
@@ -441,11 +519,11 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
 
         if ($orderId === '') {
             http_response_code(400);
-            $this->log('Webhook rejected — orderId missing. phPaymentId=' . $phPaymentId, Log::WARNING);
-            exit;
+            $this->log('Webhook rejected - orderId missing. phPaymentId=' . $phPaymentId, Log::WARNING);
+            return;
         }
 
-        // Verify by calling the API directly — never trust the webhook body for state.
+        // Verify by calling the API directly - never trust the webhook body for state.
         $creds = $this->getActiveCredentials();
 
         $verifyUrl = rtrim(self::PAYMENT_API_URL, '/')
@@ -462,31 +540,31 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
 
             if ($apiResponse->code !== 200) {
                 http_response_code(502);
-                $this->log('Webhook rejected — verify API HTTP=' . $apiResponse->code . ' orderId=' . $orderId, Log::ERROR);
-                exit;
+                $this->log('Webhook rejected - verify API HTTP=' . $apiResponse->code . ' orderId=' . $orderId, Log::ERROR);
+                return;
             }
 
             $apiData = json_decode((string) $apiResponse->body, true);
 
             if (!is_array($apiData)) {
                 http_response_code(502);
-                $this->log('Webhook rejected — verify API invalid JSON. orderId=' . $orderId, Log::ERROR);
-                exit;
+                $this->log('Webhook rejected - verify API invalid JSON. orderId=' . $orderId, Log::ERROR);
+                return;
             }
 
             $paymentState  = strtolower((string) ($apiData['paymentState'] ?? ''));
             $transactionId = (string) ($apiData['transactionId'] ?? $transactionId);
         } catch (\RuntimeException $e) {
             http_response_code(502);
-            $this->log('Webhook rejected — verify exception: ' . $e->getMessage(), Log::ERROR);
-            exit;
+            $this->log('Webhook rejected - verify exception: ' . $e->getMessage(), Log::ERROR);
+            return;
         }
 
         $order = $this->loadOrder($orderId);
         if ($order === null) {
             http_response_code(404);
             $this->log('Webhook: order not found. orderId=' . $orderId, Log::WARNING);
-            exit;
+            return;
         }
 
         $result = $this->syncPaymentStatus($order, $paymentState, $phPaymentId, $transactionId, 'Webhook process', false);
@@ -497,12 +575,6 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
             'order_id' => $orderId,
             'result'   => $result,
         ]);
-        exit;
-        } catch (\Throwable $e) {
-            http_response_code(500);
-            $this->log('Webhook unhandled exception: ' . $e->getMessage(), Log::ERROR);
-            exit;
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -526,12 +598,12 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
                 $this->handleAjaxPay();
                 break;
 
-            case 'webhook':
-                $this->handleWebhook();
+            case 'consoleredirect':
+                $this->handleAjaxConsoleRedirect();
                 break;
 
             default:
-                // OAuth activation return — must validate CSRF
+                // OAuth activation return - must validate CSRF
                 if (!Session::checkToken('get')) {
                     $this->log('Activation: CSRF token mismatch.', Log::WARNING);
                     $this->jsRedirect(
@@ -553,7 +625,7 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
                     );
                 }
 
-                // The actual activation work happens in SetupbuttonField::getInput() —
+                // The actual activation work happens in SetupbuttonField::getInput() -
                 // redirect the admin back to the plugin edit page so it can run there
                 // (it reads licenseId / authorizationCode from the URL).
                 $extensionId = $this->getExtensionId();
@@ -590,7 +662,7 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
         $orderId = (string) $input->getString('order_id', '');
 
         $cancelUrl = Uri::base()
-            . 'index.php?option=com_j2commerce&view=checkout&task=confirmPayment'
+            . 'index.php?option=com_j2commerce&task=checkout.confirmPayment'
             . '&orderpayment_type=' . $this->_name
             . '&paction=cancel&order_id=' . urlencode($orderId);
 
@@ -616,9 +688,9 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
         $currency   = strtoupper((string) ($order->currency_code ?? $order->order_currency_code ?? 'USD'));
 
         $returnUrl  = Uri::base()
-            . 'index.php?option=com_j2commerce&view=checkout&task=confirmPayment'
+            . 'index.php?option=com_j2commerce&task=checkout.confirmPayment'
             . '&orderpayment_type=' . $this->_name
-            . '&paction=display&order_id=' . urlencode($orderId);
+            . '&order_id=' . urlencode($orderId);
 
         $webhookUrl = Uri::base()
             . 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce&format=raw&action=webhook'
@@ -637,7 +709,7 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
         if ($redirectUrl === 'APP_INACTIVE') {
             $this->jsRedirect(
                 Uri::base()
-                . 'index.php?option=com_j2commerce&view=checkout&task=confirmPayment'
+                . 'index.php?option=com_j2commerce&task=checkout.confirmPayment'
                 . '&orderpayment_type=' . $this->_name
                 . '&paction=display&order_id=' . urlencode($orderId)
                 . '&ph_error=inactive'
@@ -647,17 +719,84 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
         if ($redirectUrl === 'ALREADY_PAID') {
             $this->jsRedirect(
                 Uri::base()
-                . 'index.php?option=com_j2commerce&view=checkout&task=confirmPayment'
+                . 'index.php?option=com_j2commerce&task=checkout.confirmPayment'
                 . '&orderpayment_type=' . $this->_name
                 . '&paction=display&order_id=' . urlencode($orderId)
             );
         }
 
         if ($redirectUrl === null || $redirectUrl === '') {
-            $this->jsRedirect($cancelUrl, Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_PAYMENT_CREATE_FAILED'), 'error');
+            $this->jsRedirect(
+                Uri::base()
+                . 'index.php?option=com_j2commerce&task=checkout.confirmPayment'
+                . '&orderpayment_type=' . $this->_name
+                . '&paction=display&order_id=' . urlencode($orderId)
+                . '&ph_error=create_failed'
+            );
         }
 
+        $this->syncPaymentStatus($order, 'pending', 0, '', 'PaymentInitiated', false);
         $this->jsRedirect($redirectUrl);
+    }
+
+    /**
+     * Admin-only: look up the Paymenthood payment id for an order and redirect
+     * the merchant to the payment's detail page in the Paymenthood console.
+     * Invoked from the "View in Paymenthood" button on the admin order view.
+     */
+    private function handleAjaxConsoleRedirect(): void
+    {
+        $app = Factory::getApplication();
+
+        // Back-office only, and protect against CSRF (token is on the button URL).
+        if (!$app->isClient('administrator') || !Session::checkToken('get')) {
+            $this->jsRedirect(
+                Uri::base(),
+                Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_INVALID_REQUEST'),
+                'error'
+            );
+        }
+
+        $orderId = (string) $app->getInput()->getString('order_id', '');
+        $back    = (string) ($_SERVER['HTTP_REFERER'] ?? (Uri::base() . 'index.php?option=com_j2commerce&view=orders'));
+
+        if ($orderId === '' || $this->needsSetup()) {
+            $this->jsRedirect($back, Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONSOLE_UNAVAILABLE'), 'error');
+        }
+
+        $creds     = $this->getActiveCredentials();
+        $paymentId = '';
+
+        $verifyUrl = rtrim(self::PAYMENT_API_URL, '/')
+            . '/api/apps/' . urlencode($creds['app_id']) . '/payments/referenceId:' . urlencode($orderId);
+
+        try {
+            $response = HttpFactory::getHttp()->get(
+                $verifyUrl,
+                ['Accept' => 'application/json', 'Authorization' => 'Bearer ' . $creds['token']],
+                15
+            );
+
+            if ($response->code === 200) {
+                $data = json_decode((string) $response->body, true);
+                if (is_array($data)) {
+                    $paymentId = (string) ($data['paymentId'] ?? '');
+                }
+            }
+        } catch (\RuntimeException $e) {
+            $this->log('Console redirect: API error - ' . $e->getMessage(), Log::WARNING);
+        }
+
+        if ($paymentId === '') {
+            $this->log('Console redirect: no paymentId for orderId=' . $orderId, Log::WARNING);
+            $this->jsRedirect($back, Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONSOLE_UNAVAILABLE'), 'error');
+        }
+
+        $consoleUrl = rtrim(self::PANEL_URL, '/') . '/' . urlencode($creds['app_id'])
+            . '/payments/detail?appId=' . urlencode($creds['app_id'])
+            . '&paymentId=' . urlencode($paymentId);
+
+        $this->jsRedirect($consoleUrl);
     }
 
     // -----------------------------------------------------------------------
@@ -709,22 +848,18 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
                 '.phh-icons{display:inline-flex;flex-wrap:wrap;align-items:center;gap:6px;margin-left:10px;vertical-align:middle}'
                 + '.phh-icons img{height:20px;width:auto;max-width:48px;object-fit:contain;vertical-align:middle}'
                 + '.phh-icons .phh-cc{display:inline-flex;align-items:center}'
-                + '.phh-icons .phh-cc svg{height:18px;width:auto;color:#374151;vertical-align:middle}'
-                + '@keyframes phh-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}'
-                + '.phh-skel{display:inline-block;width:38px;height:20px;border-radius:4px;background:linear-gradient(90deg,#e2e8f0 0%,#f1f5f9 50%,#e2e8f0 100%);background-size:200% 100%;animation:phh-shimmer 1.2s ease-in-out infinite}';
+                + '.phh-icons .phh-cc svg{height:18px;width:auto;color:#374151;vertical-align:middle}';
             document.head.appendChild(s);
         }
 
         var strip = document.createElement('span');
         strip.className = 'phh-icons';
-        strip.innerHTML = '<span class="phh-skel"></span><span class="phh-skel"></span><span class="phh-skel"></span>';
         label.appendChild(strip);
 
         fetch(ajaxUrl, { credentials: 'same-origin' })
             .then(function (r) { return r.json(); })
             .then(function (methods) {
-                strip.innerHTML = '';
-                if (!Array.isArray(methods) || !methods.length) { return; }
+                if (!Array.isArray(methods) || !methods.length) return;
                 var html = '';
                 for (var i = 0; i < methods.length; i++) {
                     var group  = methods[i];
@@ -749,7 +884,7 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
                 }
                 strip.innerHTML = html;
             })
-            .catch(function () { strip.innerHTML = ''; });
+            .catch(function () {});
     }
 
     if (document.readyState === 'loading') {
@@ -758,13 +893,77 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
         init();
     }
 })();
+
+// Fill the deferred provider tiles on the Paymenthood payment card (#ph-methods).
+// The card is rendered by onPrePayment and may be injected into the page via AJAX,
+// so we watch the DOM with a MutationObserver instead of relying on an inline
+// <script> (which would not execute when inserted through innerHTML).
+(function () {
+    var ajaxUrl = {$jsAjaxUrl};
+    var ccSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="4" width="22" height="16" rx="2" ry="2"/><line x1="1" y1="10" x2="23" y2="10"/><line x1="5" y1="15" x2="9" y2="15"/></svg>';
+
+    function fillGrid(grid) {
+        if (!grid || grid.dataset.phLoaded) { return; }
+        grid.dataset.phLoaded = '1';
+
+        var ccTile = '<div class="ph-method-tile"><span class="ph-icon ph-icon-card">' + ccSvg + '</span></div>';
+
+        fetch(ajaxUrl, { credentials: 'same-origin' })
+            .then(function (r) { return r.json(); })
+            .then(function (methods) {
+                if (!Array.isArray(methods) || !methods.length) { grid.style.display = 'none'; return; }
+                var html = '';
+                for (var i = 0; i < methods.length; i++) {
+                    var group  = methods[i];
+                    var method = group.checkoutMethod || '';
+                    var items  = group.paymentCheckoutMethodItems || [];
+                    if (method === 'CreditCard') {
+                        html += ccTile;
+                    } else if (method === 'ProviderHostedPage') {
+                        for (var j = 0; j < items.length; j++) {
+                            var profile = items[j] && items[j].paymentProfile;
+                            if (!profile) { continue; }
+                            var prov = profile.paymentProvider;
+                            if (!prov) { continue; }
+                            var u1 = prov.iconUri1 || '', u2 = prov.iconUri2 || '';
+                            var name = (prov.provider || 'Payment Provider').replace(/</g, '&lt;').replace(/"/g, '&quot;');
+                            var ok1 = u1 && (u1.indexOf('https://') === 0 || u1.indexOf('data:image/') === 0);
+                            var ok2 = u2 && (u2.indexOf('https://') === 0 || u2.indexOf('data:image/') === 0);
+                            if (ok1) {
+                                html += '<div class="ph-method-tile"><span class="ph-icon"><img src="' + u1 + '" alt="' + name + '" class="ph-provider-logo"></span></div>';
+                            } else if (ok2) {
+                                html += '<div class="ph-method-tile"><span class="ph-icon"><span class="ph-dark-pill"><img src="' + u2 + '" alt="' + name + '" class="ph-provider-logo"></span></span></div>';
+                            }
+                        }
+                    }
+                }
+                if (html === '') { grid.style.display = 'none'; return; }
+                grid.innerHTML = html;
+            })
+            .catch(function () { grid.style.display = 'none'; });
+    }
+
+    function scan() {
+        fillGrid(document.getElementById('ph-methods'));
+    }
+
+    if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', scan);
+    } else {
+        scan();
+    }
+
+    if (window.MutationObserver) {
+        new MutationObserver(scan).observe(document.documentElement, { childList: true, subtree: true });
+    }
+})();
 JS;
 
         Factory::getDocument()->addScriptDeclaration($script);
     }
 
     // -----------------------------------------------------------------------
-    // Helpers — credentials, order loading, hashing, status sync
+    // Helpers - credentials, order loading, hashing, status sync
     // -----------------------------------------------------------------------
 
     /** Return the active app_id + token based on sandbox/live mode. */
@@ -814,7 +1013,7 @@ JS;
             $factory = Factory::getApplication()->bootComponent('com_j2commerce')->getMVCFactory();
             $order   = $factory->createTable('Order', 'Administrator');
         } catch (\Throwable $e) {
-            $this->log('loadOrder: could not create Order table — ' . $e->getMessage(), Log::ERROR);
+            $this->log('loadOrder: could not create Order table - ' . $e->getMessage(), Log::ERROR);
             return null;
         }
 
@@ -887,7 +1086,7 @@ JS;
 
     /**
      * Apply a Paymenthood payment state to a J2Commerce order.
-     * Idempotent — skips if already at the target status.
+     * Idempotent - skips if already at the target status.
      *
      * @return string 'changed'|'skipped'|'not_found'
      */
@@ -900,7 +1099,7 @@ JS;
         bool $terminalOnly
     ): string {
         if ($terminalOnly && !in_array($paymentState, ['captured', 'failed', 'disputed', 'refunded'], true)) {
-            $this->log($trigger . ' skipped — non-terminal state. paymentState=' . $paymentState);
+            $this->log($trigger . ' skipped - non-terminal state. paymentState=' . $paymentState);
             return 'skipped';
         }
 
@@ -913,57 +1112,22 @@ JS;
         };
 
         if ((int) $order->order_state_id === $newStatus) {
-            $this->log($trigger . ' skipped — already at status ' . $newStatus . '. orderId=' . $order->order_id);
+            $this->log($trigger . ' skipped - already at status ' . $newStatus . '. orderId=' . $order->order_id);
             return 'skipped';
         }
 
-        $order->order_state_id    = $newStatus;
-        $order->transaction_status = strtoupper($paymentState);
-        if ($phPaymentId > 0) {
-            $order->transaction_id = (string) $phPaymentId;
-        }
-        $order->transaction_details = json_encode([
-            'paymentId'     => $phPaymentId,
-            'transactionId' => $transactionId,
-            'paymentState'  => $paymentState,
-            'trigger'       => $trigger,
-            'updatedAt'     => gmdate('Y-m-d\TH:i:s\Z'),
-        ], JSON_UNESCAPED_SLASHES);
+        $order->order_state_id = $newStatus;
 
         if (!$order->store()) {
             $this->log($trigger . ' save failed: ' . $order->getError(), Log::ERROR);
             return 'not_found';
         }
 
-        // Remove the J2Commerce auto-generated "Order status changed from X to Y" entry
-        // that OrderTable::store() creates on every status change — we add our own entry below.
-        try {
-            $db      = Factory::getContainer()->get(DatabaseInterface::class);
-            $oid     = (string) $order->order_id;
-            $langStr = Text::_('COM_J2COMMERCE_STATUS_CHANGED');
-            $prefix  = str_contains($langStr, '%')
-                ? rtrim(explode('%', $langStr)[0]) . '%'
-                : 'Order status changed%';
-            $cleanQuery = $db->getQuery(true)
-                ->delete($db->quoteName('#__j2commerce_orderhistories'))
-                ->where($db->quoteName('order_id') . ' = :oid')
-                ->where($db->quoteName('comment') . ' LIKE :prefix')
-                ->bind(':oid', $oid)
-                ->bind(':prefix', $prefix);
-            $db->setQuery($cleanQuery);
-            $db->execute();
-        } catch (\Throwable) {
-            // Non-critical — do not abort status sync
-        }
-
-        $idDisplay = $transactionId !== ''
-            ? 'transactionId=' . $transactionId
-            : 'paymentId=' . $phPaymentId;
         $comment = Text::sprintf(
             'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_HISTORY_COMMENT',
             $trigger,
             $paymentState,
-            $idDisplay
+            $transactionId !== '' ? $transactionId : (string) $phPaymentId
         );
 
         OrderHistoryHelper::add(
@@ -1039,12 +1203,25 @@ JS;
         $countryCd = (string) ($info->billing_country_code ?? '');
         $userId    = (int) ($order->user_id ?? 0);
 
-        // ── Amount breakdown (items, totals, adjustments) ────────────────────
-        $breakdown = $this->buildOrderAmountBreakdown($order, $amount);
+        // Paymenthood's ValidateAmount requires the line items to reconcile with
+        // the amount breakdown: total + totalTax == SUM((item.amount + item.tax) * qty).
+        // We send the order as a SINGLE net line item built from the same breakdown,
+        // so that equality holds exactly regardless of J2Commerce per-line rounding.
+        $amountBreakdown = $this->buildOrderAmountBreakdown($order, $amount);
+
+        $items = [[
+            'name'        => 'Order ' . $orderId,
+            'description' => '',
+            'amount'      => $amountBreakdown['total'],
+            'quantity'    => 1,
+            'tax'         => $amountBreakdown['totalTax'],
+            'sku'         => $orderId,
+            'category'    => 'PhysicalGoods',
+        ]];
 
         $payload = [
             'referenceId'                 => $orderId,
-            'amount'                      => $breakdown['amount'],
+            'amount'                      => round($amount, 2),
             'currency'                    => $currency,
             'autoCapture'                 => true,
             'showPayRecurringInCheckout'  => false,
@@ -1072,15 +1249,15 @@ JS;
                 'orderId'     => $orderId,
                 'description' => 'Order ' . $orderId,
                 'customId'    => null,
-                'amount'      => $breakdown['orderAmount'],
-                'items'       => $breakdown['items'],
+                'amount'      => $amountBreakdown,
+                'items' => $items,
             ],
         ];
 
         $apiUrl = rtrim(self::PAYMENT_API_URL, '/')
             . '/api/apps/' . urlencode($appId) . '/payments/hosted-page';
 
-        $this->log(sprintf('[Order %s] POST %s amount=%.2f %s items=%d', $orderId, $apiUrl, $breakdown['amount'], $currency, count($breakdown['items'])));
+        $this->log(sprintf('[Order %s] POST %s amount=%.2f %s', $orderId, $apiUrl, $amount, $currency));
 
         try {
             $response = HttpFactory::getHttp()->post(
@@ -1132,104 +1309,62 @@ JS;
     }
 
     /**
-     * Build the amount breakdown required by Paymenthood's ValidateAmount rules.
+     * Build the customerOrder.amount breakdown so it passes Paymenthood's
+     * server-side ValidateAmount check, which enforces TWO equalities:
      *
-     * Rules enforced server-side:
-     *   1. If totalTax is supplied → every item must have non-null tax
-     *   2. totalTax = Σ (item.tax × item.quantity)
-     *   3. amount.total + totalTax = Σ ((item.amount + item.tax) × item.quantity)
-     *      → item.amount is per-unit price EXCLUDING tax
-     *   4. payment.amount = total + totalTax + shipping + handling − discount − shippingDiscount
+     *   (1) amount.total + amount.totalTax
+     *         == SUM over items of (item.amount + item.tax) * item.quantity
+     *   (2) <payment amount>
+     *         == total + totalTax + shipping + insurance + handling
+     *            - discount - shippingDiscount
      *
-     * @param  object $order          J2Commerce order row (must expose order_* columns)
-     * @param  float  $fallbackAmount order_total to use when no items are found in DB
-     * @return array{amount: float, orderAmount: array<string, float>, items: list<array<string, mixed>>}
+     * J2Commerce stores flat per-order totals already in the order currency. The
+     * authoritative number is the charge (order total); we derive the NET items
+     * subtotal from it so rule (2) holds exactly. The caller then emits a single
+     * line item equal to this net subtotal (+ tax) so rule (1) holds exactly too
+     * (see createHostedPayment). Using one consolidated line avoids per-line
+     * rounding drift that would otherwise break rule (1).
+     *
+     * @param object $order         The loaded J2Commerce order row.
+     * @param float  $paymentAmount The authoritative amount charged (order total).
+     *
+     * @return array{total:float,handling:int,insurance:int,discount:float,shipping:float,shippingDiscount:int,totalTax:float}
      */
-    private function buildOrderAmountBreakdown(object $order, float $fallbackAmount): array
+    private function buildOrderAmountBreakdown(object $order, float $paymentAmount): array
     {
-        $orderId  = (string) ($order->order_id ?? '');
-        $items    = [];
-        $itemsNet = 0.0; // Σ (unit_price_excl_tax × qty)
-        $itemsTax = 0.0; // Σ (unit_tax × qty)
-        $hasItems = false;
+        $paymentAmount = round($paymentAmount, 2);
+        $tax           = round((float) ($order->order_tax ?? 0), 2);
+        $shipping      = round((float) ($order->order_shipping ?? 0), 2);
+        $discount      = round(abs((float) ($order->order_discount ?? 0)), 2);
 
-        try {
-            $db    = $this->getDatabase();
-            $query = $db->getQuery(true)
-                ->select([
-                    $db->quoteName('orderitem_name', 'name'),
-                    $db->quoteName('orderitem_sku', 'sku'),
-                    $db->quoteName('orderitem_quantity', 'quantity'),
-                    $db->quoteName('orderitem_finalprice_without_tax', 'line_net'),
-                    $db->quoteName('orderitem_per_item_tax', 'unit_tax'),
-                ])
-                ->from($db->quoteName('#__j2commerce_orderitems'))
-                ->where($db->quoteName('order_id') . ' = ' . $db->quote($orderId));
+        // Net goods subtotal (excluding tax), derived so rule (2) is exact:
+        //   payment = netSubtotal + tax + shipping - discount
+        $netSubtotal = round($paymentAmount - $tax - $shipping + $discount, 2);
 
-            foreach ($db->setQuery($query)->loadAssocList() ?: [] as $row) {
-                $qty     = max(1, (int) $row['quantity']);
-                $lineNet = round((float) $row['line_net'], 5);
-                $unitTax = round((float) $row['unit_tax'], 5);
-                $unitNet = round($lineNet / $qty, 5);
-
-                $items[] = [
-                    'name'        => (string) $row['name'],
-                    'description' => '',
-                    'amount'      => round($unitNet, 2),
-                    'quantity'    => $qty,
-                    'tax'         => round($unitTax, 2),
-                    'sku'         => (string) $row['sku'],
-                    'category'    => 'PhysicalGoods',
-                ];
-
-                $itemsNet += round($unitNet * $qty, 2);
-                $itemsTax += round($unitTax * $qty, 2);
-            }
-
-            $itemsNet = round($itemsNet, 2);
-            $itemsTax = round($itemsTax, 2);
-            $hasItems = !empty($items);
-        } catch (\Throwable $e) {
-            $this->log('[Order ' . $orderId . '] Item query failed: ' . $e->getMessage(), Log::WARNING);
-        }
-
-        $shipping         = round((float) ($order->order_shipping    ?? 0) + (float) ($order->order_shipping_tax ?? 0), 2);
-        $discount         = round((float) ($order->order_discount    ?? 0) + (float) ($order->order_credit      ?? 0), 2);
-        $handling         = round((float) ($order->order_surcharge   ?? 0) + (float) ($order->order_fees        ?? 0), 2);
-        $shippingDiscount = 0.0;
-        $insurance        = 0.0;
-
-        if ($hasItems) {
-            $paymentAmount  = round($itemsNet + $itemsTax + $shipping + $handling - $discount - $shippingDiscount, 2);
-            $orderAmountNet = $itemsNet;
-            $orderAmountTax = $itemsTax;
-
-            $orderTotal = round((float) ($order->order_total ?? 0), 2);
-            if (abs($paymentAmount - $orderTotal) > 0.01) {
-                $this->log(sprintf(
-                    '[Order %s] Amount mismatch: derived=%.2f order_total=%.2f (diff=%.5f). Using derived.',
-                    $orderId, $paymentAmount, $orderTotal, $paymentAmount - $orderTotal
-                ), Log::WARNING);
-            }
-        } else {
-            $paymentAmount  = round($fallbackAmount, 2);
-            $orderAmountTax = null;
-            $orderAmountNet = round($paymentAmount - $shipping - $handling + $discount, 2);
-            $this->log('[Order ' . $orderId . '] No items found — sending breakdown without totalTax.', Log::WARNING);
+        // Guard against unusual totals (e.g. a discount larger than the goods)
+        // that would make the subtotal negative. Fall back to a single net line
+        // equal to the full charge with no tax/shipping/discount split - this
+        // still satisfies both rules exactly.
+        if ($netSubtotal < 0) {
+            return [
+                'total'            => $paymentAmount,
+                'handling'         => 0,
+                'insurance'        => 0,
+                'discount'         => 0,
+                'shipping'         => 0,
+                'shippingDiscount' => 0,
+                'totalTax'         => 0,
+            ];
         }
 
         return [
-            'amount'      => $paymentAmount,
-            'orderAmount' => array_filter([
-                'total'            => $orderAmountNet,
-                'handling'         => $handling,
-                'insurance'        => $insurance,
-                'discount'         => $discount,
-                'shipping'         => $shipping,
-                'shippingDiscount' => $shippingDiscount,
-                'totalTax'         => $orderAmountTax,
-            ], static fn ($v) => $v !== null),
-            'items'       => $items,
+            'total'            => $netSubtotal,
+            'handling'         => 0,
+            'insurance'        => 0,
+            'discount'         => $discount,
+            'shipping'         => $shipping,
+            'shippingDiscount' => 0,
+            'totalTax'         => $tax,
         ];
     }
 
@@ -1405,7 +1540,8 @@ JS;
         ?string $payUrl,
         float $amount = 0,
         string $currency = '',
-        string $orderId = ''
+        string $orderId = '',
+        ?string $methodsAjaxUrl = null
     ): string {
         $uriBase    = Uri::base();
         $serverHost = (string) ($_SERVER['HTTP_HOST'] ?? $_SERVER['SERVER_NAME'] ?? '');
@@ -1463,14 +1599,14 @@ JS;
 
         $css = '<style>'
             . '#ph-wrap{max-width:460px;margin:32px auto;padding:0 16px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}'
-            . '#ph-card{position:relative;background:#fff;border-radius:24px;border:1.5px solid rgba(99,91,255,.18);box-shadow:0 0 0 4px rgba(99,91,255,.06),0 8px 40px rgba(15,23,42,.13),0 2px 8px rgba(99,91,255,.08);overflow:hidden}'
+            . '#ph-card{background:#fff;border-radius:24px;border:1.5px solid rgba(99,91,255,.18);box-shadow:0 0 0 4px rgba(99,91,255,.06),0 8px 40px rgba(15,23,42,.13),0 2px 8px rgba(99,91,255,.08);overflow:hidden}'
             . '#ph-card-header{display:flex;align-items:center;justify-content:space-between;padding:20px 24px;background:linear-gradient(135deg,#0f172a 0%,#1e3a5f 100%)}'
             . '#ph-card-header .ph-brand{display:flex;align-items:center}'
             . '#ph-card-header .ph-brand-logo{display:block!important;flex:0 0 auto;height:56px!important;min-height:56px!important;max-height:56px!important;width:auto!important;max-width:none!important}'
             . '.ph-order-ref{display:flex;align-items:center;justify-content:center;gap:8px;text-align:center;margin-bottom:14px;font-size:12px;font-weight:600;color:#64748b;letter-spacing:.03em}'
             . '.ph-order-ref span{display:inline-flex;align-items:center;gap:5px;padding:4px 12px;border-radius:8px;background:#f1f5f9;border:1px solid #e2e8f0;color:#475569;font-weight:700;font-size:12px}'
             . '.ph-order-ref svg{width:12px;height:12px;flex-shrink:0;color:#94a3b8}'
-            . '#ph-card-body{padding:24px;transition:opacity .2s}'
+            . '#ph-card-body{padding:24px}'
             . '.ph-methods{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:24px}'
             . '.ph-method-tile{display:inline-flex;align-items:center;justify-content:center;width:100%;height:68px;padding:8px;border:1.5px solid #e2e8f0;border-radius:14px;background:#f8fafc}'
             . '.ph-method-tile .ph-icon{display:flex;align-items:center;justify-content:center;width:100%;height:100%}'
@@ -1489,18 +1625,9 @@ JS;
             . '.ph-sandbox-badge{display:inline-flex;align-items:center;gap:4px;padding:4px 10px;border-radius:6px;background:rgba(251,191,36,.15);border:1px solid rgba(251,191,36,.4);color:#b45309;font-size:11px;font-weight:700;letter-spacing:.04em;text-transform:uppercase}'
             . '.ph-sandbox-badge svg{width:12px;height:12px;flex-shrink:0}'
             . '@media(max-width:380px){.ph-methods{grid-template-columns:repeat(2,1fr)}.ph-provider-logo{max-height:34px;max-width:54px}}'
-            . '#ph_pay_btn .ph-spinner{display:none;width:16px;height:16px;border:2.5px solid rgba(255,255,255,.3);border-top-color:#fff;border-radius:50%;flex-shrink:0;animation:ph-spin .7s linear infinite}'
-            . '#ph_pay_btn.ph-loading{opacity:.7;pointer-events:none;cursor:default}'
-            . '#ph_pay_btn.ph-loading>svg{display:none}'
-            . '#ph_pay_btn.ph-loading .ph-spinner{display:block}'
-            . '@keyframes ph-spin{to{transform:rotate(360deg)}}'
-            . '@keyframes ph-spin{to{transform:rotate(360deg)}}'
-            . '#ph-overlay{display:none;position:absolute;inset:0;z-index:10;background:#fff;flex-direction:column;align-items:center;justify-content:center;gap:16px;padding:32px;box-sizing:border-box;border-radius:24px}'
-            . '#ph-card.ph-redirecting #ph-overlay{display:flex}'
-            . '#ph-card.ph-redirecting #ph-card-body{opacity:0;pointer-events:none}'
-            . '.ph-ov-spinner{width:48px;height:48px;border:4px solid #e2e8f0;border-top-color:#1d4ed8;border-radius:50%;animation:ph-spin .75s linear infinite}'
-            . '.ph-ov-title{font-size:15px;font-weight:700;color:#0f172a;margin:0;text-align:center}'
-            . '.ph-ov-sub{font-size:13px;color:#64748b;margin:0;text-align:center;line-height:1.5}'
+            . '.ph-skeleton-tile{position:relative;overflow:hidden;background:#f1f5f9;border-color:#e2e8f0}'
+            . '.ph-skeleton-tile::after{content:"";position:absolute;inset:0;background:linear-gradient(90deg,rgba(226,232,240,0) 0,rgba(148,163,184,.45) 50%,rgba(226,232,240,0) 100%);background-size:200% 100%;animation:ph-skl 1.15s ease-in-out infinite}'
+            . '@keyframes ph-skl{0%{background-position:200% 0}100%{background-position:-200% 0}}'
             . '</style>';
 
         $localhostBanner = '';
@@ -1522,7 +1649,7 @@ JS;
                 . '</div>';
         }
 
-        $amountLabel  = $amount > 0 ? ' — ' . htmlspecialchars(number_format($amount, 2) . ' ' . $currency, ENT_QUOTES, 'UTF-8') : '';
+        $amountLabel  = $amount > 0 ? ' - ' . htmlspecialchars(number_format($amount, 2) . ' ' . $currency, ENT_QUOTES, 'UTF-8') : '';
         $safeContinue = htmlspecialchars($continueText, ENT_QUOTES, 'UTF-8') . $amountLabel;
         $safeRedirect = htmlspecialchars($redirectText, ENT_QUOTES, 'UTF-8');
         $arrowSvg     = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>';
@@ -1532,7 +1659,17 @@ JS;
             ? '<span class="ph-sandbox-badge"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4"/><path d="M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636-2.87L13.637 3.59a1.914 1.914 0 0 0-3.274 0z"/><path d="M12 17h.01"/></svg>Sandbox</span>'
             : '';
 
-        if (empty($methods) || $cards === '') {
+        // Deferred mode: render skeleton tiles now. The real provider icons are
+        // loaded in the browser by the onBeforeRender loader, which uses a
+        // MutationObserver so it works even when J2Commerce injects this card
+        // into the checkout page via AJAX (where an inline <script> would NOT run).
+        $deferred = $methodsAjaxUrl !== null;
+
+        if ($deferred) {
+            $cards = str_repeat('<div class="ph-method-tile ph-skeleton-tile"></div>', 4);
+        }
+
+        if (!$deferred && (empty($methods) || $cards === '')) {
             return $css . $localhostBanner
                 . '<div id="ph-wrap"><div id="ph-card"><div id="ph-card-header"><div class="ph-brand">'
                 . '<img src="' . $logoUrl . '" alt="Paymenthood" class="ph-brand-logo">'
@@ -1544,7 +1681,7 @@ JS;
 
         if ($payUrl !== null && $payUrl !== '') {
             $safeHref = htmlspecialchars($payUrl, ENT_QUOTES, 'UTF-8');
-            $payBtn   = '<a href="' . $safeHref . '" id="ph_pay_btn" onclick="this.classList.add(\'ph-loading\');document.getElementById(\'ph-card\').classList.add(\'ph-redirecting\')">' . $arrowSvg . $safeContinue . '<span class="ph-spinner"></span></a>';
+            $payBtn   = '<a href="' . $safeHref . '" id="ph_pay_btn">' . $arrowSvg . $safeContinue . '</a>';
         } else {
             $payBtn = '<button type="button" id="ph_pay_btn" disabled>' . $arrowSvg . $safeContinue . '</button>';
         }
@@ -1559,9 +1696,8 @@ JS;
         return $css . $localhostBanner
             . '<div id="ph-wrap"><div id="ph-card">'
             . '<div id="ph-card-header"><div class="ph-brand"><img src="' . $logoUrl . '" alt="Paymenthood" class="ph-brand-logo"></div></div>'
-            . '<div id="ph-overlay"><div class="ph-ov-spinner"></div><p class="ph-ov-title">Redirecting to Paymenthood</p><p class="ph-ov-sub">Please wait while we prepare your secure payment&hellip;</p></div>'
             . '<div id="ph-card-body">'
-            . '<div class="ph-methods">' . $cards . '</div>'
+            . '<div class="ph-methods" id="ph-methods">' . $cards . '</div>'
             . '<div class="ph-divider"></div>'
             . '<div class="ph-redirect-msg">'
             . '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>'
@@ -1577,8 +1713,7 @@ JS;
         string $currency,
         string $date,
         string $paymentState = 'pending',
-        string $redirectUrl = '',
-        int $paymentId = 0
+        string $redirectUrl = ''
     ): string {
         $currencySymbol = match ($currency) {
             'EUR' => '&euro;',
@@ -1629,7 +1764,7 @@ JS;
         $amountSafe  = htmlspecialchars($amount, ENT_QUOTES, 'UTF-8');
         $currencySafe = htmlspecialchars($currency, ENT_QUOTES, 'UTF-8');
 
-        $html = <<<HTML
+        return <<<HTML
 <style>
 .phrc{max-width:560px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#fff;border-radius:24px;border:1.5px solid #e2e8f0;overflow:hidden;text-align:center}
 .phrc-top{padding:40px 32px 28px;background:linear-gradient(135deg,#0f172a 0%,#1e3a5f 100%)}
@@ -1671,59 +1806,6 @@ JS;
   </div>
 </div>
 HTML;
-
-        if ($paymentId > 0) {
-            $creds        = $this->getActiveCredentials();
-            $logoDir      = dirname(__DIR__, 2) . '/images/logos/';
-            $pluginBase   = Uri::root() . 'plugins/j2commerce/payment_paymenthood/images/logos/';
-            $logoDarkUrl  = is_file($logoDir . 'paymenthood-logo-dark.png')
-                ? 'data:image/png;base64,' . base64_encode(file_get_contents($logoDir . 'paymenthood-logo-dark.png'))
-                : htmlspecialchars($pluginBase . 'paymenthood-logo-dark.png', ENT_QUOTES, 'UTF-8');
-            $logoLightUrl = is_file($logoDir . 'paymenthood-logo-light.png')
-                ? 'data:image/png;base64,' . base64_encode(file_get_contents($logoDir . 'paymenthood-logo-light.png'))
-                : htmlspecialchars($pluginBase . 'paymenthood-logo-light.png', ENT_QUOTES, 'UTF-8');
-            $consoleUrl   = htmlspecialchars(
-                rtrim(self::PANEL_URL, '/') . '/' . $creds['app_id'] . '/payments/detail'
-                . '?appId='     . urlencode($creds['app_id'])
-                . '&paymentId=' . $paymentId,
-                ENT_QUOTES, 'UTF-8'
-            );
-            $pidSafe = (string) $paymentId;
-            $html .= <<<PHCONSOLE
-<style>
-.phdc{max-width:560px;margin:16px auto 0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#fff;border-radius:20px;border:1.5px solid #e2e8f0;overflow:hidden;box-shadow:0 2px 8px rgba(15,23,42,.07)}
-.phdc-header{display:flex;align-items:center;justify-content:space-between;padding:14px 20px;background:#f8fafc;border-bottom:1px solid #e2e8f0}
-.phdc-logo{height:22px;width:auto}
-.phdc-logo-dk{display:none}.phdc-logo-lt{display:block}
-.phdc-header-label{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.07em;color:#94a3b8}
-.phdc-body{padding:20px 22px 22px;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
-.phdc-pid-label{font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:#94a3b8;margin-bottom:4px}
-.phdc-pid-value{font-size:28px;font-weight:800;color:#0f172a;letter-spacing:-.5px;line-height:1}
-.phdc-btn{display:inline-flex;align-items:center;gap:7px;padding:11px 20px;border-radius:12px;background:linear-gradient(135deg,#1d4ed8 0%,#0f172a 100%);color:#fff;font-size:13px;font-weight:700;text-decoration:none;white-space:nowrap;flex-shrink:0;transition:opacity .15s}
-.phdc-btn:hover{opacity:.88}.phdc-btn svg{width:13px;height:13px;flex-shrink:0}
-@media(prefers-color-scheme:dark){.phdc{background:#1e293b;border-color:#334155;box-shadow:0 2px 8px rgba(0,0,0,.3)}.phdc-header{background:#0f172a;border-color:#334155}.phdc-logo-dk{display:block}.phdc-logo-lt{display:none}.phdc-header-label{color:#475569}.phdc-pid-label{color:#475569}.phdc-pid-value{color:#f1f5f9}}
-</style>
-<div class="phdc">
-  <div class="phdc-header">
-    <img src="{$logoDarkUrl}" alt="Paymenthood" class="phdc-logo phdc-logo-dk">
-    <img src="{$logoLightUrl}" alt="Paymenthood" class="phdc-logo phdc-logo-lt">
-    <span class="phdc-header-label">Payment Details</span>
-  </div>
-  <div class="phdc-body">
-    <div>
-      <div class="phdc-pid-label">Payment ID</div>
-      <div class="phdc-pid-value">{$pidSafe}</div>
-    </div>
-    <a href="{$consoleUrl}" target="_blank" rel="noopener noreferrer" class="phdc-btn">
-      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
-      View Payment Details
-    </a>
-  </div>
-</div>
-PHCONSOLE;
-        }
-
-        return $html;
     }
 
     private function buildServiceUnavailableCard(): string
@@ -1754,6 +1836,52 @@ PHCONSOLE;
   <div class="phrc-unavail-body">
     <p class="phrc-unavail-msg">{$msg}</p>
     <p class="phrc-unavail-hint">{$hint}</p>
+  </div>
+</div>
+HTML;
+    }
+
+    /**
+     * Friendly error card shown in the checkout area when the hosted-payment
+     * session could not be created (e.g. the API returned an error). No charge
+     * has been made, so we reassure the buyer and offer a one-click retry.
+     */
+    private function buildPaymentErrorCard(string $retryUrl): string
+    {
+        $title    = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_PAYMENT_ERROR_TITLE');
+        $sub      = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_PAYMENT_ERROR_SUB');
+        $msg      = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_PAYMENT_ERROR_MESSAGE');
+        $retryTxt = htmlspecialchars(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_PAYMENT_ERROR_RETRY'), ENT_QUOTES, 'UTF-8');
+
+        $retryBtn = $retryUrl !== ''
+            ? '<a href="' . htmlspecialchars($retryUrl, ENT_QUOTES, 'UTF-8') . '" class="phrc-err-retry">'
+                . '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/></svg>'
+                . $retryTxt . '</a>'
+            : '';
+
+        return <<<HTML
+<style>
+.phrc-err{max-width:560px;margin:0 auto;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:#fff;border-radius:24px;border:1.5px solid #e2e8f0;overflow:hidden;text-align:center}
+.phrc-err-top{padding:40px 32px 28px;background:linear-gradient(135deg,#7f1d1d 0%,#b91c1c 100%)}
+.phrc-err-icon{width:64px;height:64px;background:rgba(255,255,255,.15);border:2px solid rgba(255,255,255,.3);border-radius:50%;display:inline-flex;align-items:center;justify-content:center;margin-bottom:16px}
+.phrc-err-icon svg{width:32px;height:32px;stroke:#fff;fill:none}
+.phrc-err h3{font-size:22px;font-weight:700;color:#fff;margin:0;letter-spacing:-.3px}
+.phrc-err-sub{font-size:15px;color:rgba(255,255,255,.78);margin:8px 0 0;font-weight:400}
+.phrc-err-body{padding:32px 32px 28px}
+.phrc-err-msg{font-size:16px;color:#1e293b;font-weight:500;line-height:1.6;margin:0 0 22px}
+.phrc-err-retry{display:inline-flex;align-items:center;justify-content:center;gap:8px;padding:14px 28px;border-radius:14px;background:linear-gradient(135deg,#1d4ed8 0%,#0f172a 100%);color:#fff;font-size:15px;font-weight:700;text-decoration:none;transition:opacity .15s}
+.phrc-err-retry svg{width:16px;height:16px}
+.phrc-err-retry:hover{opacity:.92}
+</style>
+<div class="phrc-err">
+  <div class="phrc-err-top">
+    <div class="phrc-err-icon"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg></div>
+    <h3>{$title}</h3>
+    <p class="phrc-err-sub">{$sub}</p>
+  </div>
+  <div class="phrc-err-body">
+    <p class="phrc-err-msg">{$msg}</p>
+    {$retryBtn}
   </div>
 </div>
 HTML;
