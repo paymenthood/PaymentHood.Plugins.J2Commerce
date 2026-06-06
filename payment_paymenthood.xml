@@ -100,17 +100,8 @@
                        description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_CANCELLED_DESC"
                        default="6" />
 
-                <field name="payment_status_disputed"
-                       type="J2storeorderstatus"
-                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_DISPUTED_LABEL"
-                       description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_DISPUTED_DESC"
-                       default="3" />
-
-                <field name="payment_status_refunded"
-                       type="J2storeorderstatus"
-                       label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_REFUNDED_LABEL"
-                       description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_REFUNDED_DESC"
-                       default="2" />
+                <!-- Refunds and disputes map to the Failed status above:
+                     J2Commerce ships no native Refunded/Disputed order status. -->
 
                 <field name="geozone_id"
                        type="J2storegeozones"
