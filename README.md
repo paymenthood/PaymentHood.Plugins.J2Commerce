@@ -91,6 +91,17 @@ images/logos/paymenthood-logo-{light,dark}.png
 | `onAjaxPaymenthood`                     | OAuth callback, checkout-methods JSON, pay redirect |
 | `onBeforeRender`                        | Inject the provider-icon strip at checkout          |
 
+## About PaymentHood
+
+[PaymentHood](https://www.paymenthood.com) is a payment orchestration platform that connects your store to 30+ payment providers through a single free, open-source plugin — with automatic routing, failover, webhook verification and server-side confirmation handled for you. Add or switch providers from a dashboard without touching code.
+
+- 🔌 **One integration, 30+ providers** — PayPal, Stripe, Adyen, Paystack, Razorpay, Binance Pay and more
+- 🆓 **Free & open-source** — no per-transaction fee from PaymentHood; you pay only your provider's processing fees
+- 🔁 **Automatic routing & failover** between providers
+- 🛡️ **Signed webhooks + server-side verification** built in
+
+**Links:** [Website](https://www.paymenthood.com) · [J2Commerce integration](https://www.paymenthood.com/integrations/j2commerce/) · [Docs](https://docs.paymenthood.com) · [All integrations](https://www.paymenthood.com/integrations/) · [Create a free account](https://console.paymenthood.com/auth/signup)
+
 ## License
 
 GNU General Public License v2 or later.
