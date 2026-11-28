@@ -74,7 +74,7 @@ language/en-GB/plg_j2commerce_payment_paymenthood.ini
 language/en-GB/plg_j2commerce_payment_paymenthood.sys.ini
 media/css/{setupbutton,providers}.css
 media/js/setupbutton.js
-images/logos/paymenthood-logo-{light,dark}.png
+images/logos/paymenthood-logo-{light,dark,plate}.png — plate: the light one on a white plate, the checkout's default image
 ```
 
 ## Events handled

@@ -146,11 +146,12 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
     public function onGetPaymentPlugins(Event $event): void
     {
         // Logo shown next to the method name in the checkout payment list.
-        // Falls back to the bundled Paymenthood logo when no custom image is set.
+        // Falls back to the bundled Paymenthood logo when no custom image is set: the one drawn for a white ground, on
+        // a white plate of its own, as the site template may be dark and J2Commerce renders the image itself.
         $image = (string) $this->params->get('display_image', '');
 
         if ($image === '') {
-            $image = Uri::root() . 'plugins/j2commerce/payment_paymenthood/images/logos/paymenthood-logo-light.png';
+            $image = Uri::root() . 'plugins/j2commerce/payment_paymenthood/images/logos/paymenthood-logo-plate.png';
         }
 
         $result   = $event->getArgument('result', []);
@@ -243,18 +244,20 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
 
         // Logo + shimmer-skeleton styling, registered in the document head (not
         // inline in the card body). Light variant (dark artwork) for light themes;
-        // dark variant (light artwork) for OS / Bootstrap / Joomla dark mode.
+        // dark variant (light artwork) for Bootstrap / Joomla dark mode. The card is
+        // J2Commerce's admin card, dark only where the admin is: Joomla 5.1 and later
+        // say so on <html> (data-bs-theme), and Joomla 4 has no dark admin. The
+        // system's dark mode alone put the light artwork on a light card there.
         Factory::getDocument()->addStyleDeclaration(
             '.ph-od-logo{height:52px;width:auto;max-width:230px;object-fit:contain;vertical-align:middle}'
             . '.ph-od-logo--dk{display:none}'
-            . '@media(prefers-color-scheme:dark){.ph-od-logo--lt{display:none}.ph-od-logo--dk{display:inline-block}}'
             . '[data-bs-theme="dark"] .ph-od-logo--lt,.joomla-color-scheme-dark .ph-od-logo--lt{display:none}'
             . '[data-bs-theme="dark"] .ph-od-logo--dk,.joomla-color-scheme-dark .ph-od-logo--dk{display:inline-block}'
             . '.ph-od-sk{position:relative;overflow:hidden;display:inline-block;background:#e2e8f0;border-radius:6px;vertical-align:middle}'
             . '.ph-od-sk::after{content:"";position:absolute;inset:0;transform:translateX(-100%);background:linear-gradient(90deg,rgba(255,255,255,0),rgba(255,255,255,.65) 50%,rgba(255,255,255,0));animation:ph-od-sweep 1.2s infinite}'
             . '@keyframes ph-od-sweep{100%{transform:translateX(100%)}}'
             . '[data-bs-theme="dark"] .ph-od-sk,.joomla-color-scheme-dark .ph-od-sk{background:#334155}'
-            . '@media(prefers-color-scheme:dark){.ph-od-sk{background:#334155}.ph-od-sk::after{background:linear-gradient(90deg,rgba(255,255,255,0),rgba(148,163,184,.28) 50%,rgba(255,255,255,0))}}'
+            . '[data-bs-theme="dark"] .ph-od-sk::after,.joomla-color-scheme-dark .ph-od-sk::after{background:linear-gradient(90deg,rgba(255,255,255,0),rgba(148,163,184,.28) 50%,rgba(255,255,255,0))}'
         );
 
         $html = '<div id="ph-od-card" data-url="' . $safeInfo . '" class="j2c-detail-card-payment j2c-detail-card d-flex justify-content-between align-items-center flex-wrap gap-2 p-3 mb-3">'
