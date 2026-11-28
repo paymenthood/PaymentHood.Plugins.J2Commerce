@@ -1,5 +1,4 @@
 document.addEventListener('DOMContentLoaded', function () {
-    var licenseInput = document.querySelector('input[name="jform[params][license_id]"]');
     var sandboxInput = document.querySelector('input[name="jform[params][sandbox]"]');
 
     var isDarkTheme = function () {
@@ -282,39 +281,4 @@ document.addEventListener('DOMContentLoaded', function () {
             new ResizeObserver(syncProviderGrid).observe(card);
         });
     }
-
-    if (!licenseInput) {
-        return;
-    }
-
-    var connectedRows = [];
-
-    document.querySelectorAll('.ph-connected-only').forEach(function (element) {
-        var row = element.closest('.control-group, .control-wrapper, .mb-3, .field-spacer, .form-group');
-
-        if (!row) {
-            row = element.closest('fieldset, .controls, .control-field');
-        }
-
-        if (row) {
-            connectedRows.push(row);
-        }
-    });
-
-    var syncVisibility = function () {
-        var isConnected = licenseInput.value.trim() !== '';
-        connectedRows.forEach(function (row) {
-            row.style.display = isConnected ? '' : 'none';
-        });
-    };
-
-    syncVisibility();
-
-    var observer = new MutationObserver(syncVisibility);
-    observer.observe(licenseInput, {
-        attributes: true,
-        attributeFilter: ['value']
-    });
-
-    licenseInput.addEventListener('change', syncVisibility);
 });

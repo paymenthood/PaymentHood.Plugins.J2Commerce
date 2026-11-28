@@ -1,7 +1,13 @@
 <?php
 /**
- * SetupbuttonField â€” renders the Paymenthood activation/gateways card and
- * handles the OAuth return URL (licenseId + authorizationCode â†’ app credentials).
+ * SetupbuttonField — renders the Paymenthood connection card of the plugin's settings page: the Connect button, or
+ * the connected license with its ids, the Sandbox and Live gateway cards, "Connect to another license" and
+ * "Disconnect".
+ *
+ * It only reads and renders. The buttons post to the plugin's administrator-only com_ajax actions (see
+ * Paymenthood::onAjaxPaymenthood), which do the connecting: drawing this page starts no connect, and no key or
+ * secret is printed in it. The one thing a draw can write is the carry-over, once, of a connection that an earlier
+ * version of the plugin kept in the params (ConnectionStore::load).
  *
  * Used by the J2Commerce plugin manifest:
  *   <field name="setup_button" type="Setupbutton" ... />
@@ -14,14 +20,15 @@ namespace J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Field;
 \defined('_JEXEC') or die;
 
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Extension\Paymenthood;
+use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ConnectionStore;
 use Joomla\CMS\Factory;
 use Joomla\CMS\Form\FormField;
 use Joomla\CMS\Http\HttpFactory;
 use Joomla\CMS\Language\Text;
 use Joomla\CMS\Layout\FileLayout;
-use Joomla\CMS\Log\Log;
 use Joomla\CMS\Session\Session;
 use Joomla\CMS\Uri\Uri;
+use Joomla\Database\DatabaseInterface;
 
 class SetupbuttonField extends FormField
 {
@@ -42,53 +49,16 @@ class SetupbuttonField extends FormField
             true
         );
 
-        $input       = $app->getInput();
-        $extensionId = $input->getInt('extension_id', 0);
+        $connection = (new ConnectionStore(Factory::getContainer()->get(DatabaseInterface::class)))->load();
 
-        // Handle OAuth activation callback (licenseId + authorizationCode in URL)
-        $licenseId         = $input->getString('licenseId', '');
-        $authorizationCode = $input->get('authorizationCode', '', 'RAW');
-        $activationError   = '';
-
-        if ($licenseId !== '' && $authorizationCode !== '' && $extensionId > 0) {
-            if (!Session::checkToken('get')) {
-                $activationError = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_ACTIVATION_CSRF_ERROR');
-                $this->log('Activation: CSRF token mismatch on plugin settings callback.', Log::WARNING);
-            } elseif (!$this->isAlreadyActivated($extensionId, $licenseId)) {
-                [$isError, $message] = $this->processActivation($extensionId, $licenseId, $authorizationCode);
-                if ($isError) {
-                    $activationError = $message;
-                }
-            } else {
-                $this->log('Activation: skipped â€” license already activated.');
-            }
-        }
-
-        // Re-read params after the possible activation save above.
-        $db    = Factory::getContainer()->get(\Joomla\Database\DatabaseInterface::class);
-        $query = $db->getQuery(true)
-            ->select($db->quoteName('params'))
-            ->from($db->quoteName('#__extensions'))
-            ->where($db->quoteName('extension_id') . ' = ' . (int) $extensionId);
-
-        $params = json_decode($db->setQuery($query)->loadResult() ?? '{}', true) ?: [];
-
-        $sandboxAppId = (string) ($params['sandbox_app_id'] ?? '');
-        $sandboxToken = (string) ($params['sandbox_token'] ?? '');
-        $liveAppId    = (string) ($params['live_app_id'] ?? '');
-        $liveToken    = (string) ($params['live_token'] ?? '');
+        $sandboxAppId = $connection['sandbox_app_id'];
+        $sandboxToken = $connection['sandbox_token'];
+        $liveAppId    = $connection['live_app_id'];
+        $liveToken    = $connection['live_token'];
 
         $sandboxConnected = $sandboxAppId !== '' && $sandboxToken !== '';
         $liveConnected    = $liveAppId !== '' && $liveToken !== '';
         $isConnected      = $sandboxConnected || $liveConnected;
-
-        $returnUrl = Uri::base()
-            . 'index.php?option=com_plugins&view=plugin&layout=edit&extension_id=' . $extensionId
-            . '&' . Session::getFormToken() . '=1';
-
-        $setupUrl = Paymenthood::PANEL_URL
-            . '/auth/signin?returnUrl=' . urlencode($returnUrl)
-            . '&grantAuthorization=true';
 
         $baseLogoUrl = Uri::root() . 'plugins/j2commerce/payment_paymenthood/images/logos/';
         $logoLight   = $baseLogoUrl . 'paymenthood-logo-light.png';
@@ -101,13 +71,20 @@ class SetupbuttonField extends FormField
             || ($serverHost !== '' && $this->isLocalhostUrl('http://' . $serverHost . '/'));
 
         return $this->renderLayout([
-            'activationError' => $activationError,
-            'isConnected'     => $isConnected,
-            'isLocalhost'     => $isLocalhost,
-            'setupUrl'        => $setupUrl,
-            'logoLight'        => $logoLight,
-            'logoDark'         => $logoDark,
-            'apps'             => [
+            'isConnected'   => $isConnected,
+            'isLocalhost'   => $isLocalhost,
+            // The buttons' actions, each a POST with Joomla's form token. No address of the Paymenthood console is
+            // made here: the connect action makes it, for the one connect it starts.
+            'connectUrl'    => Uri::base() . Paymenthood::CONNECT_ACTION_URL . 'connect',
+            'disconnectUrl' => Uri::base() . Paymenthood::CONNECT_ACTION_URL . 'disconnect',
+            'formToken'     => Session::getFormToken(),
+            'licenseName'   => $connection['license_name'],
+            'licenseId'     => $connection['license_id'],
+            'liveAppId'     => $liveAppId,
+            'sandboxAppId'  => $sandboxAppId,
+            'logoLight'     => $logoLight,
+            'logoDark'      => $logoDark,
+            'apps'          => [
                 [
                     'mode'             => 'sandbox',
                     'isConnected'      => $sandboxConnected,
@@ -122,15 +99,21 @@ class SetupbuttonField extends FormField
                 ],
             ],
             'text' => [
-                'connect'       => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT'),
-                'manage'        => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_GATEWAYS_MANAGE'),
-                'setup'         => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_GATEWAYS_SETUP'),
-                'connected'       => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_CONNECTED'),
-                'connectedHeader' => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECTED_HEADER'),
-                'notConnected'  => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_GATEWAYS_NOT_CONNECTED'),
-                'setupRequired' => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_SETUP_REQUIRED_TITLE'),
-                'sandbox'       => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_MODE_SANDBOX'),
-                'live'          => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_MODE_LIVE'),
+                'connect'           => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT'),
+                'manage'            => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_GATEWAYS_MANAGE'),
+                'setup'             => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_GATEWAYS_SETUP'),
+                'connected'         => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_CONNECTED'),
+                'connectedTo'       => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECTED_TO_LICENSE'),
+                'licenseId'         => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_LICENSE_ID'),
+                'liveAppId'         => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_LIVE_APP_ID'),
+                'sandboxAppId'      => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_SANDBOX_APP_ID'),
+                'connectAnother'    => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_ANOTHER'),
+                'disconnect'        => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISCONNECT'),
+                'disconnectConfirm' => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISCONNECT_CONFIRM'),
+                'notConnected'      => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_GATEWAYS_NOT_CONNECTED'),
+                'setupRequired'     => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_SETUP_REQUIRED_TITLE'),
+                'sandbox'           => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_MODE_SANDBOX'),
+                'live'              => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_MODE_LIVE'),
             ],
         ]);
     }
@@ -171,162 +154,6 @@ class SetupbuttonField extends FormField
         return [
             'isSetupCompleted' => !empty($data['isConnectFirstGateway']),
         ];
-    }
-
-    private function isAlreadyActivated(int $extensionId, string $licenseId): bool
-    {
-        $db    = Factory::getContainer()->get(\Joomla\Database\DatabaseInterface::class);
-        $query = $db->getQuery(true)
-            ->select($db->quoteName('params'))
-            ->from($db->quoteName('#__extensions'))
-            ->where($db->quoteName('extension_id') . ' = ' . (int) $extensionId);
-
-        $stored = json_decode($db->setQuery($query)->loadResult() ?? '{}', true);
-
-        if (!is_array($stored) || (string) ($stored['license_id'] ?? '') !== $licenseId) {
-            return false;
-        }
-
-        return !empty($stored['sandbox_app_id']) || !empty($stored['live_app_id']);
-    }
-
-    /**
-     * GET /api/licenses/{licenseId} â†’ save app credentials to #__extensions params.
-     *
-     * @return array{0: bool, 1: string} [isError, message]
-     */
-    private function processActivation(int $extensionId, string $licenseId, string $authorizationCode): array
-    {
-        $apiUrl = rtrim(Paymenthood::PAYMENT_APP_API_URL, '/')
-            . '/api/licenses/' . urlencode($licenseId);
-
-        try {
-            $response = HttpFactory::getHttp()->get(
-                $apiUrl,
-                ['Accept' => 'text/plain', 'Authorization' => 'Bearer ' . $authorizationCode],
-                30
-            );
-        } catch (\RuntimeException $e) {
-            $this->log('Activation API unreachable: ' . $e->getMessage(), Log::ERROR);
-            return [true, 'Paymenthood API unreachable: ' . $e->getMessage()];
-        }
-
-        if ($response->code !== 200) {
-            $this->log('Activation API HTTP=' . $response->code, Log::ERROR);
-            return [true, 'Paymenthood API returned HTTP ' . $response->code];
-        }
-
-        $licenses = json_decode((string) $response->body, true);
-
-        if (!is_array($licenses) || empty($licenses)) {
-            return [true, 'Paymenthood API returned unexpected response.'];
-        }
-
-        $sandboxAppId      = '';
-        $sandboxToken      = '';
-        $liveAppId         = '';
-        $liveToken         = '';
-        $selectedIsSandbox = null;
-
-        foreach ($licenses as $license) {
-            if (!is_array($license)) {
-                continue;
-            }
-
-            $currentId = (string) ($license['licenseId'] ?? $license['id'] ?? '');
-            if ($currentId !== '' && $currentId === $licenseId) {
-                $selectedIsSandbox = !empty($license['isSandbox']);
-            }
-
-            if (!empty($license['isSandbox'])) {
-                $sandboxAppId = (string) ($license['appId']             ?? '');
-                $sandboxToken = (string) ($license['authorizationCode'] ?? '');
-            } else {
-                $liveAppId = (string) ($license['appId']             ?? '');
-                $liveToken = (string) ($license['authorizationCode'] ?? '');
-            }
-        }
-
-        $db    = Factory::getContainer()->get(\Joomla\Database\DatabaseInterface::class);
-        $query = $db->getQuery(true)
-            ->select([$db->quoteName('extension_id'), $db->quoteName('params')])
-            ->from($db->quoteName('#__extensions'))
-            ->where($db->quoteName('extension_id') . ' = ' . (int) $extensionId);
-        $row = $db->setQuery($query)->loadObject();
-
-        if (!$row) {
-            return [true, 'Could not find plugin record (extension_id=' . $extensionId . ').'];
-        }
-
-        $params = json_decode($row->params ?? '{}', true) ?: [];
-
-        $params['license_id']     = $licenseId;
-        $params['sandbox_app_id'] = $sandboxAppId;
-        $params['sandbox_token']  = $sandboxToken;
-        $params['live_app_id']    = $liveAppId;
-        $params['live_token']     = $liveToken;
-
-        if ($selectedIsSandbox === null) {
-            if ($sandboxAppId !== '' && $liveAppId === '') {
-                $selectedIsSandbox = true;
-            } elseif ($liveAppId !== '' && $sandboxAppId === '') {
-                $selectedIsSandbox = false;
-            } else {
-                $selectedIsSandbox = (int) ($params['sandbox'] ?? 1) === 1;
-            }
-        }
-        $params['sandbox'] = $selectedIsSandbox ? '1' : '0';
-
-        if ($sandboxAppId !== '' && empty($params['sandbox_webhook_secret'])) {
-            $params['sandbox_webhook_secret'] = bin2hex(random_bytes(32));
-        }
-        if ($liveAppId !== '' && empty($params['live_webhook_secret'])) {
-            $params['live_webhook_secret'] = bin2hex(random_bytes(32));
-        }
-
-        $db->setQuery(
-            $db->getQuery(true)
-                ->update($db->quoteName('#__extensions'))
-                ->set($db->quoteName('params') . ' = ' . $db->quote(json_encode($params)))
-                ->where($db->quoteName('extension_id') . ' = ' . (int) $extensionId)
-        )->execute();
-
-        $this->log('Credentials saved. mode=' . ($selectedIsSandbox ? 'sandbox' : 'live'));
-
-        if ($sandboxAppId !== '' && $sandboxToken !== '' && !empty($params['sandbox_webhook_secret'])) {
-            $this->registerWebhookAuth($sandboxAppId, $sandboxToken, $params['sandbox_webhook_secret']);
-        }
-        if ($liveAppId !== '' && $liveToken !== '' && !empty($params['live_webhook_secret'])) {
-            $this->registerWebhookAuth($liveAppId, $liveToken, $params['live_webhook_secret']);
-        }
-
-        return [false, ''];
-    }
-
-    private function registerWebhookAuth(string $appId, string $token, string $webhookSecret): void
-    {
-        $apiUrl = rtrim(Paymenthood::PAYMENT_APP_API_URL, '/') . '/api/apps/' . urlencode($appId);
-
-        $payload = json_encode([
-            'webhookAuthorizationHeaderScheme'    => ['value' => 'Bearer'],
-            'webhookAuthorizationHeaderParameter' => ['value' => $webhookSecret],
-        ], JSON_UNESCAPED_SLASHES);
-
-        try {
-            $response = HttpFactory::getHttp()->patch(
-                $apiUrl,
-                $payload,
-                [
-                    'accept'        => 'text/plain',
-                    'Content-Type'  => 'application/json',
-                    'Authorization' => 'Bearer ' . $token,
-                ],
-                15
-            );
-            $this->log('registerWebhookAuth: HTTP=' . $response->code);
-        } catch (\RuntimeException $e) {
-            $this->log('registerWebhookAuth failed: ' . $e->getMessage(), Log::WARNING);
-        }
     }
 
     // ---------------- Utility ----------------
@@ -374,21 +201,5 @@ class SetupbuttonField extends FormField
     private function getPluginRootPath(): string
     {
         return dirname(__DIR__, 2);
-    }
-
-    private function log(string $message, int $priority = Log::INFO): void
-    {
-        static $registered = false;
-
-        if (!$registered) {
-            Log::addLogger(
-                ['text_file' => 'plg_j2commerce_payment_paymenthood.php'],
-                Log::ALL,
-                ['plg_j2commerce_payment_paymenthood']
-            );
-            $registered = true;
-        }
-
-        Log::add($message, $priority, 'plg_j2commerce_payment_paymenthood');
     }
 }

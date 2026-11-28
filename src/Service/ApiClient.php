@@ -329,6 +329,89 @@ final class ApiClient
     }
 
     // -----------------------------------------------------------------------
+    // Connecting the shop to a license
+    // -----------------------------------------------------------------------
+
+    /**
+     * Trade a license's connection code for the license's two apps and a key of each:
+     * POST /api/licenses/{licenseId}/connections, the code as the bearer token, the code verifier in the body.
+     *
+     * Neither the code, the verifier nor the answer is logged: the answer holds the apps' keys.
+     *
+     * @return array{status:int, answer:mixed, licenseClosed:bool} status is the HTTP status, or 0 when Paymenthood
+     *         could not be reached; answer is the decoded body of a 200, null otherwise.
+     */
+    public function connectLicense(string $licenseId, string $authorizationCode, string $codeVerifier): array
+    {
+        $apiUrl = rtrim($this->appApiUrl, '/') . '/api/licenses/' . urlencode($licenseId) . '/connections';
+
+        try {
+            $response = HttpFactory::getHttp()->post(
+                $apiUrl,
+                json_encode(['codeVerifier' => $codeVerifier]),
+                [
+                    'Content-Type'  => 'application/json',
+                    'Accept'        => 'application/json',
+                    'Authorization' => 'Bearer ' . $authorizationCode,
+                ],
+                30
+            );
+        } catch (\Throwable $e) {
+            $this->log('connectLicense: ' . get_class($e) . ' - ' . $e->getMessage(), Log::ERROR);
+
+            return ['status' => 0, 'answer' => null, 'licenseClosed' => false];
+        }
+
+        $status   = (int) $response->code;
+        $body     = json_decode((string) $response->body, true);
+        $typeName = is_array($body) ? ($body['typeName'] ?? $body['TypeName'] ?? null) : null;
+
+        return [
+            'status'        => $status,
+            'answer'        => $status === 200 ? $body : null,
+            'licenseClosed' => $status === 400 && is_string($typeName) && str_ends_with($typeName, 'LicenseClosedException'),
+        ];
+    }
+
+    /**
+     * Tell an app which token to send with its webhooks: PATCH /api/apps/{appId}, with the app's own key.
+     * The plugin's webhook handler lets a webhook in only with this token.
+     *
+     * @return bool False when the app could not be told.
+     */
+    public function registerWebhookAuth(string $appId, string $token, string $webhookSecret): bool
+    {
+        $apiUrl = rtrim($this->appApiUrl, '/') . '/api/apps/' . urlencode($appId);
+
+        $payload = json_encode([
+            'webhookAuthorizationHeaderScheme'    => ['value' => 'Bearer'],
+            'webhookAuthorizationHeaderParameter' => ['value' => $webhookSecret],
+        ], JSON_UNESCAPED_SLASHES);
+
+        try {
+            $response = HttpFactory::getHttp()->patch(
+                $apiUrl,
+                $payload,
+                [
+                    'accept'        => 'text/plain',
+                    'Content-Type'  => 'application/json',
+                    'Authorization' => 'Bearer ' . $token,
+                ],
+                15
+            );
+        } catch (\Throwable $e) {
+            // Whatever goes wrong here, the caller has already stored the connection and must still end its request.
+            $this->log('registerWebhookAuth failed: ' . get_class($e) . ' - ' . $e->getMessage() . ' appId=' . $appId, Log::WARNING);
+
+            return false;
+        }
+
+        $this->log('registerWebhookAuth: HTTP=' . $response->code . ' appId=' . $appId);
+
+        return $response->code >= 200 && $response->code < 300;
+    }
+
+    // -----------------------------------------------------------------------
     // Internal helpers
     // -----------------------------------------------------------------------
 

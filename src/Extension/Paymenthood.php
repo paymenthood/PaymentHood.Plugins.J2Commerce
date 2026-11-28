@@ -17,7 +17,8 @@
  * onJ2CommercePrePayment                 - render the Paymenthood payment card
  * onJ2CommercePostPayment                - dispatch on paction (display/process/cancel/callback)
  * onJ2CommerceProcessWebhook             - server-to-server IPN handler
- * onAjaxPaymenthood                      - OAuth callback / checkout-methods JSON / pay-now redirect
+ * onAjaxPaymenthood                      - connect / disconnect (administrator only), checkout-methods JSON,
+ *                                          pay-now redirect, webhook
  * onBeforeRender                         - inject the small provider-icon strip on the checkout page
  */
 
@@ -32,6 +33,7 @@ use J2Commerce\Component\J2commerce\Administrator\Helper\OrderHistoryHelper;
 use J2Commerce\Component\J2commerce\Administrator\Library\Plugins\Payment;
 use J2Commerce\Component\J2commerce\Administrator\Library\Plugins\PluginLayoutTrait;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ApiClient;
+use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ConnectionStore;
 use Joomla\CMS\Factory;
 use Joomla\CMS\Language\Language;
 use Joomla\CMS\Language\Text;
@@ -61,7 +63,22 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
     public const PAYMENT_APP_API_URL = 'https://appapi.paymenthood.com';
     public const PAYMENT_API_URL     = 'https://api.paymenthood.com';
 
+    /**
+     * com_ajax address of the administrator-only connect actions (connect, connectcallback, disconnect), without the
+     * action's name and relative to the administrator's base address. SetupbuttonField builds its buttons from it.
+     */
+    public const CONNECT_ACTION_URL = 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce&format=raw&action=';
+
+    /** Session key of the pending connect: the one the logged-in administrator started and has not finished. */
+    private const PENDING_CONNECT_KEY = 'plg_j2commerce_payment_paymenthood_pending_connect';
+
+    /** A pending connect can be finished for 15 minutes. */
+    private const PENDING_CONNECT_LIFETIME = 900;
+
     private ?Payment $payment = null;
+
+    /** The stored connection to a license, read once per request (see connection()). */
+    private ?array $licenseConnection = null;
 
     private DispatcherInterface $pluginDispatcher;
 
@@ -319,7 +336,9 @@ JS);
         $app = Factory::getApplication();
         $app->setHeader('Content-Type', 'application/json; charset=utf-8', true);
 
-        if (!$app->isClient('administrator') || !Session::checkToken('get') || $this->needsSetup()) {
+        // A visitor who is not logged in has a session and a form token of their own in the administrator
+        // application too, so the token alone does not make this endpoint the administrator's.
+        if (!$this->isBackendUser() || !Session::checkToken('get') || $this->needsSetup()) {
             echo json_encode(['paymentId' => '']);
             $app->close();
         }
@@ -404,7 +423,7 @@ JS);
         $paction = (string) $input->getString('paction', '');
 
         $this->log('PostPayment dispatch: paction="' . $paction . '" order_id="'
-            . $input->getString('order_id', '') . '" uri=' . Uri::getInstance()->toString());
+            . $input->getString('order_id', '') . '"');
 
         try {
             return match ($paction) {
@@ -542,7 +561,7 @@ JS);
 
         $this->log('PostPayment ERROR branch (showing "Invalid payment request"): '
             . 'unexpected paction="' . $paction . '" order_id="' . $input->getString('order_id', '')
-            . '" ph_error="' . $input->getString('ph_error', '') . '" uri=' . Uri::getInstance()->toString(),
+            . '" ph_error="' . $input->getString('ph_error', '') . '"',
             Log::WARNING);
 
         $vars          = new \stdClass();
@@ -563,9 +582,7 @@ JS);
         $this->log('Webhook received.');
 
         $isSandbox     = (int) $this->params->get('sandbox', 1) === 1;
-        $webhookSecret = $isSandbox
-            ? (string) $this->params->get('sandbox_webhook_secret', '')
-            : (string) $this->params->get('live_webhook_secret', '');
+        $webhookSecret = $this->connection()[$isSandbox ? 'sandbox_webhook_secret' : 'live_webhook_secret'];
 
         $authHeader = $_SERVER['HTTP_AUTHORIZATION']
             ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION']
@@ -647,7 +664,7 @@ JS);
     }
 
     // -----------------------------------------------------------------------
-    // com_ajax handler (OAuth callback / checkout-methods JSON / pay redirect)
+    // com_ajax handler (connect / disconnect / checkout-methods JSON / pay redirect / webhook)
     // -----------------------------------------------------------------------
 
     public function onAjaxPaymenthood(Event $event): void
@@ -656,8 +673,8 @@ JS);
         $input  = $app->getInput();
         $action = $input->getString('action', '');
 
-        $this->log('AJAX endpoint hit. action=' . $action . ' uri=' . Uri::getInstance()->toString());
-
+        // The request's address is never logged: it can hold an administrator's form token, or the state and the
+        // authorization code of a connect. An action that is not listed below is answered with nothing.
         switch ($action) {
             case 'checkoutmethods':
                 $this->handleAjaxCheckoutMethods();
@@ -679,39 +696,17 @@ JS);
                 $this->handleAjaxOrderPaymentInfo();
                 break;
 
-            default:
-                // OAuth activation return - must validate CSRF
-                if (!Session::checkToken('get')) {
-                    $this->log('Activation: CSRF token mismatch.', Log::WARNING);
-                    $this->jsRedirect(
-                        Uri::base() . 'index.php?option=com_plugins&view=plugins&filter[folder]=j2commerce',
-                        Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_ACTIVATION_CSRF_ERROR'),
-                        'error'
-                    );
-                }
+            case 'connect':
+                $this->handleAjaxConnect();
+                break;
 
-                $licenseId         = $input->getString('licenseId', '');
-                $authorizationCode = $input->getString('authorizationCode', '');
+            case 'connectcallback':
+                $this->handleAjaxConnectCallback();
+                break;
 
-                if ($licenseId === '' || $authorizationCode === '') {
-                    $this->log('Activation: missing licenseId or authorizationCode.', Log::ERROR);
-                    $this->jsRedirect(
-                        Uri::base() . 'index.php?option=com_plugins&view=plugins&filter[folder]=j2commerce',
-                        Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_ACTIVATION_MISSING_CODE'),
-                        'error'
-                    );
-                }
-
-                // The actual activation work happens in SetupbuttonField::getInput() -
-                // redirect the admin back to the plugin edit page so it can run there
-                // (it reads licenseId / authorizationCode from the URL).
-                $extensionId = $this->getExtensionId();
-                $this->jsRedirect(
-                    Uri::base()
-                    . 'index.php?option=com_plugins&view=plugin&layout=edit&extension_id=' . $extensionId
-                    . '&licenseId=' . urlencode($licenseId)
-                    . '&authorizationCode=' . urlencode($authorizationCode)
-                );
+            case 'disconnect':
+                $this->handleAjaxDisconnect();
+                break;
         }
     }
 
@@ -741,7 +736,7 @@ JS);
             . '&paction=cancel&order_id=' . urlencode($orderId);
 
         if ($orderId === '') {
-            $this->log('Pay aborted - missing order_id. uri=' . Uri::getInstance()->toString(), Log::WARNING);
+            $this->log('Pay aborted - missing order_id.', Log::WARNING);
             $this->jsRedirect($cancelUrl, Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_INVALID_REQUEST'), 'error');
         }
 
@@ -808,6 +803,355 @@ JS);
 
         $this->syncPaymentStatus($order, 'pending', 0, '', 'PaymentInitiated', false);
         $this->jsRedirect($redirectUrl);
+    }
+
+    // -----------------------------------------------------------------------
+    // Connecting the shop to a Paymenthood license (administrator only)
+    //
+    // com_ajax has no access control of its own: it runs in the site and in the
+    // administrator application, and for a visitor who is not logged in too. So
+    // each of the three actions first makes sure of who asks (isConnectAdmin).
+    // -----------------------------------------------------------------------
+
+    /**
+     * Start of a connect: the administrator pressed Connect, or "Connect to another license", on the settings page.
+     *
+     * A POST with Joomla's form token. It makes the state and the code verifier, keeps them in the administrator's
+     * session as the pending connect, and sends the browser to the Paymenthood console with the verifier's challenge.
+     * The form token goes to this request alone, and the verifier leaves the server only in the callback's own call
+     * to Paymenthood.
+     */
+    private function handleAjaxConnect(): void
+    {
+        if (!$this->isConnectAdmin()) {
+            $this->refuseConnectRequest();
+        }
+
+        $app = Factory::getApplication();
+
+        if ($app->getInput()->getMethod() !== 'POST' || !Session::checkToken('post')) {
+            $this->log('Connect: start refused - no valid form token.', Log::WARNING);
+            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_TOKEN_ERROR'), 'error');
+        }
+
+        // Where Paymenthood sends the browser back: the callback in the shop's own administrator. It is built from
+        // Joomla's base address, which is the configured live_site where the site has one and else the host that
+        // this administrator's own request came to. Joomla keeps no other address of the site.
+        $returnUrl = Uri::base() . self::CONNECT_ACTION_URL . 'connectcallback';
+
+        if (!$this->isAcceptedReturnUrl($returnUrl)) {
+            $this->log('Connect: start refused - the administrator is not served over https.', Log::WARNING);
+            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_HTTPS_ERROR'), 'error');
+        }
+
+        $userId        = (int) $app->getIdentity()->id;
+        $state         = bin2hex(random_bytes(32));
+        $codeVerifier  = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
+        $codeChallenge = rtrim(strtr(base64_encode(hash('sha256', $codeVerifier, true)), '+/', '-_'), '=');
+
+        // One pending connect at a time: a new start takes the place of an older one.
+        $app->getSession()->set(self::PENDING_CONNECT_KEY, [
+            'state'         => $state,
+            'code_verifier' => $codeVerifier,
+            'user_id'       => $userId,
+            'created'       => time(),
+        ]);
+
+        $this->log('Connect: started. userId=' . $userId);
+
+        $app->redirect(
+            self::PANEL_URL . '/connect?returnUrl=' . urlencode($returnUrl . '&paymenthood_state=' . $state)
+            . '&codeChallenge=' . $codeChallenge
+        );
+    }
+
+    /**
+     * End of a connect: Paymenthood sent the browser back with the license the merchant chose and a code for it.
+     *
+     * The checks are made in this order, and each one that fails ends the request with nothing stored. The connection
+     * is stored whole, in one statement, and only after Paymenthood has answered with both apps of the license.
+     */
+    private function handleAjaxConnectCallback(): void
+    {
+        // 1. A logged-in administrator who may edit plugins, in the administrator application.
+        if (!$this->isConnectAdmin()) {
+            $this->refuseConnectRequest();
+        }
+
+        $app     = Factory::getApplication();
+        $session = $app->getSession();
+        $pending = $session->get(self::PENDING_CONNECT_KEY);
+
+        // 2. A pending connect in this session, started by this user, not older than 15 minutes.
+        if (
+            !is_array($pending)
+            || (int) ($pending['user_id'] ?? 0) !== (int) $app->getIdentity()->id
+            || time() - (int) ($pending['created'] ?? 0) > self::PENDING_CONNECT_LIFETIME
+        ) {
+            $session->remove(self::PENDING_CONNECT_KEY);
+            $this->log('Connect: callback refused - no pending connect of this administrator, or it has expired.', Log::WARNING);
+            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_EXPIRED_ERROR'), 'error');
+        }
+
+        // 3. The state in the address is the pending connect's own. A wrong one leaves the pending connect as it is:
+        //    a made-up link must not be able to end a connect that is under way.
+        $state = (string) ($pending['state'] ?? '');
+
+        if ($state === '' || !hash_equals($state, $this->getConnectParameter('paymenthood_state'))) {
+            $this->log('Connect: callback refused - the state is not the pending connect\'s.', Log::WARNING);
+            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_STATE_ERROR'), 'error');
+        }
+
+        // This is the one callback the pending connect allows. It is used up now, before anything else of the address
+        // is looked at and before Paymenthood is called, so the same address cannot be used a second time.
+        $codeVerifier = (string) ($pending['code_verifier'] ?? '');
+        $session->remove(self::PENDING_CONNECT_KEY);
+
+        if ($this->getConnectParameter('error') !== '') {
+            $this->log('Connect: cancelled at the Paymenthood console.');
+            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_CANCELLED'), 'warning');
+        }
+
+        // 4. A license id that is a GUID, and a code. The code goes into a request header, so it may hold no
+        //    whitespace and no control character.
+        $licenseId         = $this->getConnectParameter('licenseId');
+        $authorizationCode = $this->getConnectParameter('authorizationCode');
+
+        if (
+            preg_match('/^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/D', $licenseId) !== 1
+            || $authorizationCode === ''
+            || preg_match('/[\x00-\x20\x7f]/', $authorizationCode) === 1
+            || $codeVerifier === ''
+        ) {
+            $this->log('Connect: callback refused - no license id or no authorization code.', Log::WARNING);
+            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_MISSING_CODE'), 'error');
+        }
+
+        $api        = $this->api();
+        $result     = $api->connectLicense($licenseId, $authorizationCode, $codeVerifier);
+        $connection = $result['status'] === 200 ? $this->buildConnection($licenseId, $result['answer']) : null;
+
+        if ($connection === null) {
+            $this->log('Connect: failed. licenseId=' . $licenseId . ' http=' . $result['status'], Log::ERROR);
+            $this->endConnectRequest(
+                match (true) {
+                    $result['status'] === 0   => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_UNREACHABLE'),
+                    $result['status'] === 200 => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_UNEXPECTED_ANSWER'),
+                    $result['status'] === 401 => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_CODE_EXPIRED'),
+                    $result['status'] === 403 => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_REFUSED'),
+                    $result['licenseClosed']  => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_LICENSE_CLOSED'),
+                    default                   => Text::sprintf('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_FAILED', $result['status']),
+                },
+                'error'
+            );
+        }
+
+        // Everything of the connection at once, in place of the license that was connected before. The sandbox switch
+        // is a setting of the shop and is left as it is.
+        try {
+            $this->connectionStore()->save($connection);
+        } catch (\Throwable $e) {
+            // Only the kind of the error is logged: a database error's text can quote the statement, which holds the keys.
+            $this->log('Connect: the connection could not be stored (' . get_class($e) . ').', Log::ERROR);
+            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_STORE_ERROR'), 'error');
+        }
+
+        $this->log('Connect: connected. licenseId=' . $connection['license_id']
+            . ' liveAppId=' . $connection['live_app_id'] . ' sandboxAppId=' . $connection['sandbox_app_id']);
+
+        // As before: each app is told the token to send with its webhooks.
+        $sandboxRegistered = $api->registerWebhookAuth(
+            $connection['sandbox_app_id'],
+            $connection['sandbox_token'],
+            $connection['sandbox_webhook_secret']
+        );
+        $liveRegistered = $api->registerWebhookAuth(
+            $connection['live_app_id'],
+            $connection['live_token'],
+            $connection['live_webhook_secret']
+        );
+
+        if (!$sandboxRegistered || !$liveRegistered) {
+            $app->enqueueMessage(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_WEBHOOK_WARNING'), 'warning');
+        }
+
+        $this->endConnectRequest(
+            Text::sprintf(
+                'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_SUCCESS',
+                htmlspecialchars($connection['license_name'], ENT_QUOTES, 'UTF-8')
+            ),
+            'message'
+        );
+    }
+
+    /**
+     * Disconnect: a POST with Joomla's form token. It removes the stored connection, whole, and the shop then takes no
+     * Paymenthood payments until it is connected again.
+     */
+    private function handleAjaxDisconnect(): void
+    {
+        if (!$this->isConnectAdmin()) {
+            $this->refuseConnectRequest();
+        }
+
+        $app = Factory::getApplication();
+
+        if ($app->getInput()->getMethod() !== 'POST' || !Session::checkToken('post')) {
+            $this->log('Disconnect refused - no valid form token.', Log::WARNING);
+            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_TOKEN_ERROR'), 'error');
+        }
+
+        $licenseId = $this->connection()['license_id'];
+
+        try {
+            $this->connectionStore()->clear();
+        } catch (\Throwable $e) {
+            $this->log('Disconnect: the connection could not be removed (' . get_class($e) . ').', Log::ERROR);
+            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISCONNECT_ERROR'), 'error');
+        }
+
+        // A connect that was started and not finished must not bring a connection back after this.
+        $app->getSession()->remove(self::PENDING_CONNECT_KEY);
+
+        $this->log('Disconnected. licenseId=' . $licenseId . ' userId=' . (int) $app->getIdentity()->id);
+        $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISCONNECT_SUCCESS'), 'message');
+    }
+
+    /**
+     * The connection to store, made of Paymenthood's answer to a connect. Null unless the answer is whole: the license
+     * that was asked for, with exactly one live app and one sandbox app, each with its id and its key.
+     *
+     * @return array<string, string>|null Every one of ConnectionStore::FIELDS.
+     */
+    private function buildConnection(string $licenseId, mixed $answer): ?array
+    {
+        if (
+            !is_array($answer)
+            || !is_string($answer['licenseId'] ?? null)
+            || strcasecmp($answer['licenseId'], $licenseId) !== 0
+            || !is_array($answer['apps'] ?? null)
+            || count($answer['apps']) !== 2
+        ) {
+            return null;
+        }
+
+        $connection = [
+            'license_id'   => $answer['licenseId'],
+            'license_name' => is_string($answer['licenseName'] ?? null) ? $answer['licenseName'] : '',
+        ];
+
+        foreach ($answer['apps'] as $app) {
+            if (!is_array($app) || !is_bool($app['isSandbox'] ?? null)) {
+                return null;
+            }
+
+            $mode   = $app['isSandbox'] ? 'sandbox' : 'live';
+            $appId  = $app['appId'] ?? null;
+            $token  = $app['authorizationCode'] ?? null;
+            $secret = $app['webhookSigningSecret'] ?? null;
+
+            // A second app of the same kind, or an app without its id or its key, makes the whole answer worthless.
+            if (
+                isset($connection[$mode . '_app_id'])
+                || !is_string($appId) || $appId === ''
+                || !is_string($token) || $token === ''
+            ) {
+                return null;
+            }
+
+            $connection[$mode . '_app_id']                 = $appId;
+            $connection[$mode . '_token']                  = $token;
+            $connection[$mode . '_webhook_signing_secret'] = is_string($secret) ? $secret : '';
+
+            // The plugin's own token, which the app sends with its webhooks. A new one is made at every connect, so
+            // a license's apps are never given the token that was made for another license's.
+            $connection[$mode . '_webhook_secret'] = bin2hex(random_bytes(32));
+        }
+
+        return $connection;
+    }
+
+    /** True in the administrator application, for a logged-in user who may log in there. */
+    private function isBackendUser(): bool
+    {
+        $app = Factory::getApplication();
+
+        if (!$app->isClient('administrator')) {
+            return false;
+        }
+
+        $user = $app->getIdentity();
+
+        return $user !== null && (int) $user->id > 0 && $user->authorise('core.login.admin');
+    }
+
+    /**
+     * True for the only one who may connect or disconnect the shop: a logged-in administrator who may change a
+     * plugin's settings (what com_plugins itself asks for before it shows or saves them), in a request that names
+     * this plugin's own group.
+     */
+    private function isConnectAdmin(): bool
+    {
+        $app = Factory::getApplication();
+
+        if (!$this->isBackendUser() || $app->getInput()->getCmd('group', '') !== $this->_type) {
+            return false;
+        }
+
+        $user = $app->getIdentity();
+
+        return $user->authorise('core.manage', 'com_plugins') && $user->authorise('core.edit', 'com_plugins');
+    }
+
+    /** The answer to anyone else: a bare 403 page that tells nothing about the plugin or the shop. */
+    private function refuseConnectRequest(): never
+    {
+        http_response_code(403);
+        echo htmlspecialchars(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_NOT_ALLOWED'), ENT_QUOTES, 'UTF-8');
+        Factory::getApplication()->close();
+        exit;
+    }
+
+    /**
+     * End a connect action of the administrator: the browser goes to the plugin's settings page, which shows the
+     * message. Nothing of the request's own address is kept, so no state or code stays in the address bar.
+     */
+    private function endConnectRequest(string $message, string $type): never
+    {
+        $app = Factory::getApplication();
+        $app->enqueueMessage($message, $type);
+        $app->redirect($this->getSettingsUrl());
+        exit;
+    }
+
+    /**
+     * The plugin's settings page: com_plugins' own address for opening a plugin, which checks the right to edit it
+     * again and then goes on to the plain edit address.
+     */
+    private function getSettingsUrl(): string
+    {
+        $extensionId = $this->getExtensionId();
+
+        return Uri::base() . ($extensionId > 0
+            ? 'index.php?option=com_plugins&task=plugin.edit&extension_id=' . $extensionId
+            : 'index.php?option=com_plugins&view=plugins&filter[folder]=j2commerce');
+    }
+
+    /** Paymenthood sends a browser back only to an https address, or to http on localhost or 127.0.0.1. */
+    private function isAcceptedReturnUrl(string $url): bool
+    {
+        $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+        $host   = strtolower((string) parse_url($url, PHP_URL_HOST));
+
+        return $scheme === 'https' || ($scheme === 'http' && in_array($host, ['localhost', '127.0.0.1'], true));
+    }
+
+    /** A value of the callback's address as it was sent; '' when it is missing or is not a single value. */
+    private function getConnectParameter(string $name): string
+    {
+        $value = Factory::getApplication()->getInput()->get($name, '', 'RAW');
+
+        return is_string($value) ? trim($value) : '';
     }
 
     // -----------------------------------------------------------------------
@@ -1013,12 +1357,38 @@ JS;
     /** Return the active app_id + token based on sandbox/live mode. */
     private function getActiveCredentials(): array
     {
-        $isSandbox = (int) $this->params->get('sandbox', 1) === 1;
+        $isSandbox  = (int) $this->params->get('sandbox', 1) === 1;
+        $connection = $this->connection();
 
         return [
-            'app_id' => (string) $this->params->get($isSandbox ? 'sandbox_app_id' : 'live_app_id', ''),
-            'token'  => (string) $this->params->get($isSandbox ? 'sandbox_token'  : 'live_token',  ''),
+            'app_id' => $connection[$isSandbox ? 'sandbox_app_id' : 'live_app_id'],
+            'token'  => $connection[$isSandbox ? 'sandbox_token'  : 'live_token'],
         ];
+    }
+
+    /**
+     * The stored connection to a Paymenthood license, read once per request. Every value is '' when the shop is not
+     * connected, and when the connection cannot be read: the plugin then takes no payments.
+     *
+     * @return array<string, string> Every one of ConnectionStore::FIELDS.
+     */
+    private function connection(): array
+    {
+        if ($this->licenseConnection === null) {
+            try {
+                $this->licenseConnection = $this->connectionStore()->load();
+            } catch (\Throwable $e) {
+                $this->log('The stored connection could not be read (' . get_class($e) . ').', Log::ERROR);
+                $this->licenseConnection = array_fill_keys(ConnectionStore::FIELDS, '');
+            }
+        }
+
+        return $this->licenseConnection;
+    }
+
+    private function connectionStore(): ConnectionStore
+    {
+        return new ConnectionStore($this->getDatabase());
     }
 
     private function needsSetup(): bool

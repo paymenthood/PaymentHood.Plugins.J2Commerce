@@ -6,7 +6,7 @@
     <copyright>(C) 2024-2026 Paymenthood</copyright>
     <license>GNU General Public License version 2 or later; see LICENSE.txt</license>
     <authorEmail>support@paymenthood.io</authorEmail>
-    <authorUrl>https://www.paymenthood.io</authorUrl>
+    <authorUrl>https://www.paymenthood.com</authorUrl>
     <version>1.0.0</version>
     <description>PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_XML_DESCRIPTION</description>
 
@@ -46,14 +46,9 @@
                        description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISPLAY_NAME_DESC"
                        default="PaymentHood" />
 
-                <!-- Hidden credentials saved by the OAuth callback -->
-                <field name="license_id"             type="hidden" default="" />
-                <field name="sandbox_app_id"         type="hidden" default="" />
-                <field name="sandbox_token"          type="hidden" default="" />
-                <field name="sandbox_webhook_secret" type="hidden" default="" />
-                <field name="live_app_id"            type="hidden" default="" />
-                <field name="live_token"             type="hidden" default="" />
-                <field name="live_webhook_secret"    type="hidden" default="" />
+                <!-- The connection to a Paymenthood license (license id, app ids, keys, secrets) is no field of this
+                     form: it is kept outside the params (src/Service/ConnectionStore.php), so it is never printed in
+                     the page or posted, and a Save of these settings leaves it as it is. -->
 
                 <field name="sandbox"
                        type="radio"

@@ -1,34 +1,62 @@
 <?php
 /**
- * Setup button field layout — renders Sandbox and Live gateway cards.
+ * Setup button field layout — renders the Connect card, or the connected license with its ids, the Sandbox and Live
+ * gateway cards, "Connect to another license" and "Disconnect".
+ *
+ * The buttons that connect or disconnect carry their action's address in data-ph-post. The script at the end sends
+ * each as a POST of its own with Joomla's form token: this markup sits inside the settings form, which cannot hold
+ * another form, and a submit button here would also be what the Enter key presses in any of the form's fields.
  *
  * @var array $displayData
  */
 
 defined('_JEXEC') or die;
 
-$activationError = (string) ($displayData['activationError'] ?? '');
 $isConnected     = !empty($displayData['isConnected']);
 $isLocalhost     = !empty($displayData['isLocalhost']);
-$setupUrl        = (string) ($displayData['setupUrl'] ?? '');
+$connectUrl      = (string) ($displayData['connectUrl'] ?? '');
+$disconnectUrl   = (string) ($displayData['disconnectUrl'] ?? '');
+$formToken       = (string) ($displayData['formToken'] ?? '');
+$licenseName     = (string) ($displayData['licenseName'] ?? '');
+$licenseId       = (string) ($displayData['licenseId'] ?? '');
+$liveAppId       = (string) ($displayData['liveAppId'] ?? '');
+$sandboxAppId    = (string) ($displayData['sandboxAppId'] ?? '');
 $logoLight       = (string) ($displayData['logoLight'] ?? '');
 $logoDark        = (string) ($displayData['logoDark'] ?? '');
 $apps            = is_array($displayData['apps'] ?? null) ? $displayData['apps'] : [];
 $text            = $displayData['text'] ?? [];
 
-$connectText       = (string) ($text['connect'] ?? 'Connect');
-$manageText        = (string) ($text['manage'] ?? 'Manage Gateways');
-$setupText         = (string) ($text['setup'] ?? 'Complete Setup');
-$connectedText     = (string) ($text['connected'] ?? 'Connected');
-$connectedHeader   = (string) ($text['connectedHeader'] ?? 'PaymentHood is connected.');
-$notConnectedText  = (string) ($text['notConnected'] ?? 'Not connected');
-$setupRequiredText = (string) ($text['setupRequired'] ?? 'Setup required');
-$sandboxText       = (string) ($text['sandbox'] ?? 'Sandbox');
-$liveText          = (string) ($text['live'] ?? 'Live');
+$connectText           = (string) ($text['connect'] ?? 'Connect');
+$manageText            = (string) ($text['manage'] ?? 'Manage Gateways');
+$setupText             = (string) ($text['setup'] ?? 'Complete Setup');
+$connectedText         = (string) ($text['connected'] ?? 'Connected');
+$connectedToText       = (string) ($text['connectedTo'] ?? 'Connected to license %s');
+$licenseIdText         = (string) ($text['licenseId'] ?? 'License ID');
+$liveAppIdText         = (string) ($text['liveAppId'] ?? 'Live app ID');
+$sandboxAppIdText      = (string) ($text['sandboxAppId'] ?? 'Sandbox app ID');
+$connectAnotherText    = (string) ($text['connectAnother'] ?? 'Connect to another license');
+$disconnectText        = (string) ($text['disconnect'] ?? 'Disconnect');
+$disconnectConfirmText = (string) ($text['disconnectConfirm'] ?? 'Disconnect this shop from PaymentHood?');
+$notConnectedText      = (string) ($text['notConnected'] ?? 'Not connected');
+$setupRequiredText     = (string) ($text['setupRequired'] ?? 'Setup required');
+$sandboxText           = (string) ($text['sandbox'] ?? 'Sandbox');
+$liveText              = (string) ($text['live'] ?? 'Live');
 
-$setupUrlEscaped  = htmlspecialchars($setupUrl, ENT_QUOTES, 'UTF-8');
-$logoLightEscaped = htmlspecialchars($logoLight, ENT_QUOTES, 'UTF-8');
-$logoDarkEscaped  = htmlspecialchars($logoDark, ENT_QUOTES, 'UTF-8');
+$connectUrlEscaped    = htmlspecialchars($connectUrl, ENT_QUOTES, 'UTF-8');
+$disconnectUrlEscaped = htmlspecialchars($disconnectUrl, ENT_QUOTES, 'UTF-8');
+$logoLightEscaped     = htmlspecialchars($logoLight, ENT_QUOTES, 'UTF-8');
+$logoDarkEscaped      = htmlspecialchars($logoDark, ENT_QUOTES, 'UTF-8');
+
+// "Connected to license {name}", the name in bold. A connection carried over from an earlier version of the plugin
+// has no name and shows by its license id: "Connected to license {id}". With neither, the card says "Connected".
+$licenseLabel    = $licenseName !== '' ? $licenseName : $licenseId;
+$connectedToHtml = $licenseLabel !== ''
+    ? str_replace(
+        '%s',
+        '<strong>' . htmlspecialchars($licenseLabel, ENT_QUOTES, 'UTF-8') . '</strong>',
+        htmlspecialchars($connectedToText, ENT_QUOTES, 'UTF-8')
+    )
+    : htmlspecialchars($connectedText, ENT_QUOTES, 'UTF-8');
 ?>
 <style>
 .ph-logo-dk{display:none}.ph-logo-lt{display:block}
@@ -40,13 +68,14 @@ $logoDarkEscaped  = htmlspecialchars($logoDark, ENT_QUOTES, 'UTF-8');
 .ph-card-disconnected.ph-is-loading>*{opacity:0}
 .ph-card-disconnected.ph-is-loading::before{content:'';position:absolute;inset:0;z-index:2;background:linear-gradient(#e2e8f0 0 0) 1.15rem 1rem/148px 40px no-repeat,linear-gradient(#e2e8f0 0 0) 11.2rem 1.35rem/270px 16px no-repeat,linear-gradient(#e2e8f0 0 0) 1.15rem calc(100% - 3rem)/190px 38px no-repeat,linear-gradient(90deg,rgba(255,255,255,0) 0%,rgba(255,255,255,.72) 50%,rgba(255,255,255,0) 100%) 0 0/200% 100% no-repeat;animation:ph-skeleton-shimmer 1.15s ease-in-out infinite}
 [data-bs-theme="dark"] .ph-card-disconnected.ph-is-loading::before,.joomla-color-scheme-dark .ph-card-disconnected.ph-is-loading::before{background:linear-gradient(#334155 0 0) 1.15rem 1rem/148px 40px no-repeat,linear-gradient(#334155 0 0) 11.2rem 1.35rem/270px 16px no-repeat,linear-gradient(#334155 0 0) 1.15rem calc(100% - 3rem)/190px 38px no-repeat,linear-gradient(90deg,rgba(15,23,42,0) 0%,rgba(148,163,184,.24) 50%,rgba(15,23,42,0) 100%) 0 0/200% 100% no-repeat}
+.ph-connection-ids{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.25rem 1rem;max-width:720px;margin:0 0 1rem;font-size:.875rem;color:#1e293b}
+.ph-connection-ids dt{font-weight:600}
+.ph-connection-ids dd{margin:0;font-family:monospace;overflow-wrap:anywhere}
+.ph-connection-actions{display:flex;flex-wrap:wrap;gap:.5rem}
+.ph-card-connected-title{min-width:0;overflow-wrap:anywhere}
+@media(prefers-color-scheme:dark){.ph-connection-ids{color:#e2e8f0}}
+[data-bs-theme="dark"] .ph-connection-ids,.joomla-color-scheme-dark .ph-connection-ids{color:#e2e8f0}
 </style>
-<?php if ($activationError !== '') : ?>
-<div class="alert alert-danger alert-dismissible fade show mb-3" role="alert">
-    <?= htmlspecialchars($activationError, ENT_QUOTES, 'UTF-8'); ?>
-    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
-</div>
-<?php endif; ?>
 
 <?php if ($isLocalhost) : ?>
 <style>
@@ -80,9 +109,9 @@ $logoDarkEscaped  = htmlspecialchars($logoDark, ENT_QUOTES, 'UTF-8');
         <span class="ph-card-disconnected-title"><?= htmlspecialchars($setupRequiredText, ENT_QUOTES, 'UTF-8'); ?></span>
     </div>
     <div class="card-body ph-card-disconnected-body">
-        <a href="<?= $setupUrlEscaped; ?>" class="btn btn-primary">
+        <button type="button" class="btn btn-primary" data-ph-post="<?= $connectUrlEscaped; ?>">
             &#128279;&nbsp;<?= htmlspecialchars($connectText, ENT_QUOTES, 'UTF-8'); ?>
-        </a>
+        </button>
     </div>
 </div>
 <?php endif; ?>
@@ -95,9 +124,19 @@ $logoDarkEscaped  = htmlspecialchars($logoDark, ENT_QUOTES, 'UTF-8');
             <img src="<?= $logoLightEscaped; ?>" alt="Paymenthood" class="ph-logo ph-logo-lt" loading="eager" decoding="async">
             <img src="<?= $logoDarkEscaped; ?>" alt="Paymenthood" class="ph-logo ph-logo-dk" loading="eager" decoding="async">
         </div>
-        <span class="ph-card-connected-title"><?= htmlspecialchars($connectedHeader, ENT_QUOTES, 'UTF-8'); ?></span>
+        <span class="ph-card-connected-title"><?= $connectedToHtml; ?></span>
     </div>
     <div class="card-body ph-card-connected-body">
+<dl class="ph-connection-ids">
+<?php if ($licenseId !== '') : ?>
+    <dt><?= htmlspecialchars($licenseIdText, ENT_QUOTES, 'UTF-8'); ?></dt>
+    <dd><?= htmlspecialchars($licenseId, ENT_QUOTES, 'UTF-8'); ?></dd>
+<?php endif; ?>
+    <dt><?= htmlspecialchars($liveAppIdText, ENT_QUOTES, 'UTF-8'); ?></dt>
+    <dd><?= htmlspecialchars($liveAppId, ENT_QUOTES, 'UTF-8'); ?></dd>
+    <dt><?= htmlspecialchars($sandboxAppIdText, ENT_QUOTES, 'UTF-8'); ?></dt>
+    <dd><?= htmlspecialchars($sandboxAppId, ENT_QUOTES, 'UTF-8'); ?></dd>
+</dl>
 <div class="ph-gateway-apps">
 <?php foreach ($apps as $app) : ?>
     <?php if (!is_array($app)) { continue; } ?>
@@ -134,8 +173,8 @@ $logoDarkEscaped  = htmlspecialchars($logoDark, ENT_QUOTES, 'UTF-8');
         ? '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2v6.5L4.5 18a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 8.5V2"/><path d="M9 2h6"/><path d="M7 14h10"/></svg>'
         : '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>';
 
-    $btnHref   = ($appConnected && $url !== '') ? $url : $setupUrlEscaped;
-    $btnTarget = ($appConnected && $url !== '') ? ' target="_blank" rel="noopener noreferrer"' : '';
+    // A connected app opens in the Paymenthood console. An app that is missing gets the connect action in its place.
+    $opensConsole = $appConnected && $url !== '';
     ?>
     <div class="ph-gateway-card ph-gateway-card--<?= $mode; ?> ph-gateway-card--<?= $stateClass; ?> ph-is-loading">
         <div class="ph-gateway-card__accent"></div>
@@ -156,13 +195,27 @@ $logoDarkEscaped  = htmlspecialchars($logoDark, ENT_QUOTES, 'UTF-8');
                 <span><?= $statusLabel; ?></span>
             </div>
 
-            <a href="<?= $btnHref; ?>"<?= $btnTarget; ?> class="<?= htmlspecialchars($btnClass, ENT_QUOTES, 'UTF-8'); ?>">
+            <?php if ($opensConsole) : ?>
+            <a href="<?= $url; ?>" target="_blank" rel="noopener noreferrer" class="<?= htmlspecialchars($btnClass, ENT_QUOTES, 'UTF-8'); ?>">
                 <?= htmlspecialchars($statusText, ENT_QUOTES, 'UTF-8'); ?>
             </a>
+            <?php else : ?>
+            <button type="button" class="<?= htmlspecialchars($btnClass, ENT_QUOTES, 'UTF-8'); ?>" data-ph-post="<?= $connectUrlEscaped; ?>">
+                <?= htmlspecialchars($statusText, ENT_QUOTES, 'UTF-8'); ?>
+            </button>
+            <?php endif; ?>
 
         </div>
     </div>
 <?php endforeach; ?>
+</div>
+<div class="ph-connection-actions">
+    <button type="button" class="btn btn-secondary btn-sm" data-ph-post="<?= $connectUrlEscaped; ?>">
+        <?= htmlspecialchars($connectAnotherText, ENT_QUOTES, 'UTF-8'); ?>
+    </button>
+    <button type="button" class="btn btn-danger btn-sm" data-ph-post="<?= $disconnectUrlEscaped; ?>" data-ph-confirm="<?= htmlspecialchars($disconnectConfirmText, ENT_QUOTES, 'UTF-8'); ?>">
+        <?= htmlspecialchars($disconnectText, ENT_QUOTES, 'UTF-8'); ?>
+    </button>
 </div>
     </div>
 </div>
@@ -195,6 +248,31 @@ $logoDarkEscaped  = htmlspecialchars($logoDark, ENT_QUOTES, 'UTF-8');
         };
         settle(visibleLogo(card),release);
         window.setTimeout(release,2500);
+    });
+    // Connect, "Connect to another license" and Disconnect — each is sent as a POST of its own, with Joomla's form
+    // token and nothing of the settings form. One press sends one request.
+    var token=<?= json_encode($formToken, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
+    var buttons=document.querySelectorAll('[data-ph-post]');
+    buttons.forEach(function(button){
+        button.addEventListener('click',function(){
+            var question=button.getAttribute('data-ph-confirm');
+            if(button.disabled||(question&&!window.confirm(question))){return;}
+            buttons.forEach(function(other){other.disabled=true;});
+            var form=document.createElement('form');
+            var field=document.createElement('input');
+            form.method='post';
+            form.action=button.getAttribute('data-ph-post');
+            field.type='hidden';
+            field.name=token;
+            field.value='1';
+            form.appendChild(field);
+            document.body.appendChild(form);
+            form.submit();
+        });
+    });
+    // Back from the Paymenthood console with the browser's Back button, the buttons work again.
+    window.addEventListener('pageshow',function(){
+        buttons.forEach(function(button){button.disabled=false;});
     });
 }());
 </script>
