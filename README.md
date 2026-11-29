@@ -18,7 +18,8 @@ A standard Joomla 4 / 5 / 6 payment plugin that integrates **Paymenthood** hoste
 - Multi-provider grid rendered on the J2Commerce payment page.
 - Sandbox + Live credentials stored side-by-side; switch with one toggle.
 - One-click connect to a PaymentHood license — no manual API keys, and no key ever shown in the settings page.
-- Server-to-server webhook with `Bearer` token verification.
+- Server-to-server webhook, checked by its `Bearer` token and by PaymentHood's signature (Standard Webhooks).
+- The buyer's pages act on an order only for its buyer: their addresses carry a proof of the order, made with the site's secret.
 - Idempotent order-status sync (webhook + return-page fallback).
 - Custom admin fields:
   - `Setupbutton` — connect / manage Paymenthood gateways.
@@ -60,7 +61,20 @@ Paymenthood calls this URL with `Authorization: Bearer <secret>`:
 {SITE_URL}/index.php?option=com_ajax&plugin=paymenthood&group=j2commerce&format=raw&action=webhook
 ```
 
-The secret is generated and registered automatically each time the shop is connected. The webhook handler verifies the token, calls Paymenthood's `GET /api/apps/{appId}/payments/referenceId:{orderId}` for authoritative state, and updates the order — idempotently.
+The secret is generated and registered automatically each time the shop is connected. The webhook handler checks, in this order:
+
+1. the token, of the active app (sandbox or live);
+2. PaymentHood's signature of the webhook (`webhook-id`, `webhook-timestamp`, `webhook-signature`, as the Standard Webhooks specification has them): an HMAC-SHA256 of the id, the time and the raw body, made with the same app's signing secret, which the shop fetches when it connects. The signed time must be within 5 minutes of the shop's clock.
+
+A webhook that fails either check gets HTTP 401, and no order is read or changed; the log says why, without the secret, the headers or the body. Only then does the handler call Paymenthood's `GET /api/apps/{appId}/payments/referenceId:{orderId}` for authoritative state and update the order — idempotently.
+
+A shop connected by an earlier version of the plugin has no signing secret stored: its webhooks are checked by the token alone, and the log says so each time, until it is connected again (**Connect to another license**, the same license). A secret rotated at the PaymentHood console makes every webhook fail the same way until the shop connects again.
+
+## Buyer's pages
+
+The pay action, the result page PaymentHood sends the buyer back to, and the cancel page act on the order named in their address only when the address carries that order's proof (`ph_proof`): an HMAC-SHA256 of the order id and J2Commerce's token of the order, keyed with the Joomla site's secret. Every address the plugin builds for the buyer carries it. Without it, nothing is paid, shown or changed: the visitor gets HTTP 403 and "This payment link is not valid. Please return to the shop." The cancel cancels only an order still waiting for payment (J2Commerce's *New*, or the pending status above), never one paid, failed, refunded or cancelled.
+
+The proof does not depend on the session, so the buyer's links still work when the session ended while the buyer paid (a bank's page can take longer than Joomla's 15 minutes) or when a phone opens the return in another browser. A site with no secret in its configuration, or an order without a token, gets no payment link (the checkout says the payment is unavailable) and every such page refuses; the log says why, as an error.
 
 > **Localhost:** webhooks cannot reach a private address. The plugin shows a banner and falls back to status sync on the buyer's return page (terminal states only — never downgrades to pending).
 
@@ -75,6 +89,9 @@ src/Extension/Paymenthood.php
 src/Field/{Setupbutton,Providers,Logviewer}Field.php
 src/Service/ApiClient.php          — calls to the PaymentHood APIs
 src/Service/ConnectionStore.php    — the connected license, its app ids, keys and secrets (kept outside the settings form)
+src/Service/OrderProof.php         — the proof of an order that the buyer's addresses carry
+src/Service/WebhookSignature.php   — the check of a webhook's signature
+tests/webhook-order-check.php      — plain-PHP checks of the webhook and the buyer's pages (php tests/webhook-order-check.php; not installed)
 layouts/field/{setupbutton,providers}.php
 tmpl/{prepayment,postpayment,message}.php
 language/en-GB/plg_j2commerce_payment_paymenthood.ini

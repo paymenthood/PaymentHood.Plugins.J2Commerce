@@ -30,10 +30,11 @@ namespace J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Extension;
 
 
 use J2Commerce\Component\J2commerce\Administrator\Helper\OrderHistoryHelper;
-use J2Commerce\Component\J2commerce\Administrator\Library\Plugins\Payment;
 use J2Commerce\Component\J2commerce\Administrator\Library\Plugins\PluginLayoutTrait;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ApiClient;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ConnectionStore;
+use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\OrderProof;
+use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\WebhookSignature;
 use Joomla\CMS\Factory;
 use Joomla\CMS\Language\Language;
 use Joomla\CMS\Language\Text;
@@ -75,14 +76,11 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
     /** A pending connect can be finished for 15 minutes. */
     private const PENDING_CONNECT_LIFETIME = 900;
 
-    private ?Payment $payment = null;
+    /** J2Commerce's own New status (its core row J2COMMERCE_NEW), which an order has until a payment is started. */
+    private const J2COMMERCE_STATUS_NEW = 5;
 
     /** The stored connection to a license, read once per request (see connection()). */
     private ?array $licenseConnection = null;
-
-    private DispatcherInterface $pluginDispatcher;
-
-    private array $pluginConfig;
 
     public function __construct(
         DispatcherInterface $dispatcher,
@@ -92,8 +90,6 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
     ) {
         parent::__construct($dispatcher, $config);
 
-        $this->pluginDispatcher = $dispatcher;
-        $this->pluginConfig     = $config;
         $this->setDatabase($db);
     }
 
@@ -384,26 +380,29 @@ JS);
             return $this->renderServiceUnavailable();
         }
 
+        // Every address made for the buyer carries the order's proof. Without the site's secret or the order's token
+        // none can be made, and no link is given that the pages would then refuse.
+        if ($this->orderProof($order) === '') {
+            $this->log('Pre-payment: no payment link can be made - ' . ($this->siteSecret() === '' ? 'the site has no secret'
+                : 'the order has no token') . '. orderId=' . $order->order_id, Log::ERROR);
+
+            return $this->renderServiceUnavailable();
+        }
+
         $currency = strtoupper((string) ($order->currency_code ?? $order->order_currency_code ?? 'USD'));
 
         if ($amount <= 0) {
             $amount = (float) ($order->order_total ?? 0);
         }
 
-        $payUrl = Uri::base()
-            . 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce&format=raw'
-            . '&action=pay&order_id=' . urlencode($orderId);
-
         // Fetch the supported providers server-side and render their tiles directly
         // in the card, so they always show without depending on client-side JS.
         $checkoutMethods = $this->api()->fetchCheckoutMethods();
 
-        $hash = $this->getPayment()->generateHash($order);
-
         $vars       = new \stdClass();
         $vars->html = $this->buildPaymentMethodSelectionForm(
             $checkoutMethods,
-            $payUrl . '&hash=' . urlencode($hash),
+            $this->payActionUrl($order),
             $amount,
             $currency,
             $orderId
@@ -419,11 +418,13 @@ JS);
         // Default to '' so an ABSENT paction (the normal buyer return) maps to the
         // display handler. getString() returns null when the param is missing, and
         // match() uses strict comparison - null would NOT equal '' and would wrongly
-        // fall through to the error branch.
-        $paction = (string) $input->getString('paction', '');
+        // fall through to the error branch. One in parts (paction[]=) is no paction.
+        $paction = $input->getString('paction', '');
+        $paction = is_string($paction) ? $paction : 'invalid';
 
-        $this->log('PostPayment dispatch: paction="' . $paction . '" order_id="'
-            . $input->getString('order_id', '') . '"');
+        // What the address says is logged cleaned only, so that no address can forge a line of the log.
+        $this->log('PostPayment dispatch: paction="' . self::loggedWord($paction) . '" order_id="'
+            . self::loggedOrderId($input->getString('order_id', '')) . '"');
 
         try {
             return match ($paction) {
@@ -446,32 +447,18 @@ JS);
 
     private function postPaymentDisplay(): string
     {
-        $app     = Factory::getApplication();
-        $input   = $app->getInput();
-        $orderId = (string) $input->getString('order_id', '');
-        $phError = (string) $input->getString('ph_error', '');
+        // Before anything else: the order of the address, for its buyer only.
+        $order   = $this->loadBuyerOrder('result page');
+        $orderId = (string) $order->order_id;
+        $phError = Factory::getApplication()->getInput()->getString('ph_error', '');
 
         if ($phError === 'inactive') {
             return $this->renderServiceUnavailable();
         }
 
-        $order = $this->loadOrder($orderId);
-
-        if ($order === null) {
-            $vars          = new \stdClass();
-            $vars->message = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_ORDER_NOT_FOUND');
-
-            return $this->renderLayout('message', $vars);
-        }
-
         if ($phError === 'create_failed') {
-            $retryUrl = Uri::base()
-                . 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce&format=raw'
-                . '&action=pay&order_id=' . urlencode($orderId)
-                . '&hash=' . urlencode($this->getPayment()->generateHash($order));
-
             $vars               = new \stdClass();
-            $vars->service_card = $this->buildPaymentErrorCard($retryUrl);
+            $vars->service_card = $this->buildPaymentErrorCard($this->payActionUrl($order));
 
             return $this->renderLayout('postpayment', $vars);
         }
@@ -527,30 +514,32 @@ JS);
 
     private function postPaymentCancel(): string
     {
-        $vars          = new \stdClass();
+        // Before anything else: the order of the address, for its buyer only.
+        $order = $this->loadBuyerOrder('cancel');
+        $state = (int) $order->order_state_id;
+        $vars  = new \stdClass();
+
+        if (!$this->isAwaitingPayment($state)) {
+            $this->log('Cancel: the order is not waiting for payment and is left as it is. orderId=' . $order->order_id
+                . ' state=' . $state);
+            $vars->message = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_INVALID_REQUEST');
+
+            return $this->renderLayout('message', $vars);
+        }
+
+        $cancelStatus          = (int) $this->params->get('payment_status_cancelled', 6);
+        $order->order_state_id = $cancelStatus;
+        $order->store();
+        OrderHistoryHelper::add(
+            orderId: (string) $order->order_id,
+            comment: Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_ORDER_HISTORY_CANCELLED'),
+            orderStateId: $cancelStatus,
+        );
+
         $vars->message = Text::_($this->params->get(
             'oncancelpayment',
             'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CANCELLED_BY_BUYER'
         ));
-
-        $app     = Factory::getApplication();
-        $orderId = (string) $app->getInput()->getString('order_id', '');
-
-        if ($orderId !== '') {
-            $order = $this->loadOrder($orderId);
-            if ($order !== null) {
-                $cancelStatus = (int) $this->params->get('payment_status_cancelled', 6);
-                if ((int) $order->order_state_id !== $cancelStatus) {
-                    $order->order_state_id = $cancelStatus;
-                    $order->store();
-                    OrderHistoryHelper::add(
-                        orderId: (string) $order->order_id,
-                        comment: Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_ORDER_HISTORY_CANCELLED'),
-                        orderStateId: $cancelStatus,
-                    );
-                }
-            }
-        }
 
         return $this->renderLayout('message', $vars);
     }
@@ -560,8 +549,8 @@ JS);
         $input = Factory::getApplication()->getInput();
 
         $this->log('PostPayment ERROR branch (showing "Invalid payment request"): '
-            . 'unexpected paction="' . $paction . '" order_id="' . $input->getString('order_id', '')
-            . '" ph_error="' . $input->getString('ph_error', '') . '"',
+            . 'unexpected paction="' . self::loggedWord($paction) . '" order_id="' . self::loggedOrderId($input->getString('order_id', ''))
+            . '" ph_error="' . self::loggedWord($input->getString('ph_error', '')) . '"',
             Log::WARNING);
 
         $vars          = new \stdClass();
@@ -581,8 +570,8 @@ JS);
     {
         $this->log('Webhook received.');
 
-        $isSandbox     = (int) $this->params->get('sandbox', 1) === 1;
-        $webhookSecret = $this->connection()[$isSandbox ? 'sandbox_webhook_secret' : 'live_webhook_secret'];
+        $mode          = (int) $this->params->get('sandbox', 1) === 1 ? 'sandbox' : 'live';
+        $webhookSecret = $this->connection()[$mode . '_webhook_secret'];
 
         $authHeader = $_SERVER['HTTP_AUTHORIZATION']
             ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION']
@@ -609,8 +598,17 @@ JS);
             return;
         }
 
+        // The body exactly as it came: the signature is over these bytes, and JSON encoded again would have others.
         $rawBody = file_get_contents('php://input');
-        if ($rawBody === false || $rawBody === '') {
+        $rawBody = is_string($rawBody) ? $rawBody : '';
+
+        // Then PaymentHood's signature, made with the signing secret of the same app, before the body is used at all.
+        if (!$this->checkWebhookSignature($this->connection()[$mode . '_webhook_signing_secret'], $rawBody, $mode)) {
+            http_response_code(401);
+            return;
+        }
+
+        if ($rawBody === '') {
             http_response_code(400);
             $this->log('Webhook rejected - empty body.', Log::WARNING);
             return;
@@ -663,6 +661,50 @@ JS);
         ]);
     }
 
+    /**
+     * True when the webhook carries PaymentHood's signature (Standard Webhooks), made with the signing secret of the
+     * app whose token it carried. Where no such secret is stored, as for a shop that an earlier version connected and
+     * an update carried over, the token alone lets it in, and the log says so every time.
+     *
+     * A refusal's log line has the reason alone, and for a webhook outside the time window the clock difference:
+     * never the secret, a header's value or the body.
+     */
+    private function checkWebhookSignature(string $signingSecret, string $rawBody, string $mode): bool
+    {
+        if ($signingSecret === '') {
+            $this->log('Webhook signature not checked - no signing secret is stored for the ' . $mode . ' app, so only'
+                . ' its bearer token was checked. Connecting again (Connect to another license, the same license)'
+                . ' fetches the secret.', Log::WARNING);
+
+            return true;
+        }
+
+        $headers         = WebhookSignature::readHeaders($_SERVER, function_exists('getallheaders') ? (getallheaders() ?: []) : []);
+        $clockDifference = null;
+        $result          = WebhookSignature::verify(
+            $signingSecret,
+            $headers['id'],
+            $headers['timestamp'],
+            $headers['signature'],
+            $rawBody,
+            time(),
+            $clockDifference
+        );
+
+        if ($result === WebhookSignature::VALID) {
+            return true;
+        }
+
+        $this->log('Webhook rejected - signature ' . $result . match ($result) {
+            WebhookSignature::OUTSIDE_WINDOW => ': the shop\'s clock minus the signed time is ' . $clockDifference . ' s.',
+            WebhookSignature::MISMATCH       => '. A signing secret rotated at the PaymentHood console makes every webhook'
+                . ' fail like this until the shop is connected again (Connect to another license, the same license).',
+            default                          => '.',
+        }, Log::WARNING);
+
+        return false;
+    }
+
     // -----------------------------------------------------------------------
     // com_ajax handler (connect / disconnect / checkout-methods JSON / pay redirect / webhook)
     // -----------------------------------------------------------------------
@@ -685,9 +727,9 @@ JS);
                 break;
 
             case 'webhook':
-                // Server-to-server IPN from Paymenthood. Authenticated by its own
-                // Bearer-token check inside handleWebhook() - NOT by a Joomla CSRF
-                // token (an external caller can't carry one).
+                // Server-to-server IPN from Paymenthood. Authenticated inside
+                // handleWebhook() by its bearer token and Paymenthood's signature -
+                // NOT by a Joomla CSRF token (an external caller can't carry one).
                 $this->handleWebhook();
                 $app->close();
                 break;
@@ -726,45 +768,20 @@ JS);
 
     private function handleAjaxPay(): void
     {
-        $app     = Factory::getApplication();
-        $input   = $app->getInput();
-        $orderId = (string) $input->getString('order_id', '');
-
-        $cancelUrl = Uri::base()
-            . 'index.php?option=com_j2commerce&task=checkout.confirmPayment'
-            . '&orderpayment_type=' . $this->_name
-            . '&paction=cancel&order_id=' . urlencode($orderId);
-
-        if ($orderId === '') {
-            $this->log('Pay aborted - missing order_id.', Log::WARNING);
-            $this->jsRedirect($cancelUrl, Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_INVALID_REQUEST'), 'error');
-        }
+        // Before anything else: the order of the address, for its buyer only.
+        $order   = $this->loadBuyerOrder('pay');
+        $orderId = (string) $order->order_id;
 
         if ($this->needsSetup()) {
             $this->log('Pay aborted - plugin not configured. orderId=' . $orderId, Log::WARNING);
-            $this->jsRedirect($cancelUrl, Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_NOT_CONFIGURED'), 'error');
-        }
-
-        $order = $this->loadOrder($orderId);
-        if ($order === null) {
-            $this->log('Pay aborted - order not found. orderId=' . $orderId, Log::WARNING);
-            $this->jsRedirect($cancelUrl, Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_ORDER_NOT_FOUND'), 'error');
-        }
-
-        if ($order->orderpayment_type !== $this->_name || !$this->getPayment()->validateHash($order)) {
-            $this->log('Pay aborted - invalid request. orderId=' . $orderId
-                . ' orderpayment_type="' . ($order->orderpayment_type ?? '') . '" expected="' . $this->_name . '"'
-                . ' hashValid=' . ($this->getPayment()->validateHash($order) ? 'yes' : 'NO'), Log::WARNING);
-            $this->jsRedirect($cancelUrl, Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_INVALID_REQUEST'), 'error');
+            $this->jsRedirect($this->buyerPageUrl($order, 'cancel'), Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_NOT_CONFIGURED'), 'error');
         }
 
         $amount     = (float) ($order->order_total ?? 0);
         $currency   = strtoupper((string) ($order->currency_code ?? $order->order_currency_code ?? 'USD'));
 
-        $returnUrl  = Uri::base()
-            . 'index.php?option=com_j2commerce&task=checkout.confirmPayment'
-            . '&orderpayment_type=' . $this->_name
-            . '&order_id=' . urlencode($orderId);
+        // Where PaymentHood sends the buyer back: the result page, with the order's proof in its address.
+        $returnUrl  = $this->buyerPageUrl($order);
 
         $webhookUrl = Uri::base()
             . 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce&format=raw&action=webhook'
@@ -773,32 +790,15 @@ JS);
         $redirectUrl = $this->api()->createHostedPayment($order, $amount, $currency, $returnUrl, $webhookUrl);
 
         if ($redirectUrl === 'APP_INACTIVE') {
-            $this->jsRedirect(
-                Uri::base()
-                . 'index.php?option=com_j2commerce&task=checkout.confirmPayment'
-                . '&orderpayment_type=' . $this->_name
-                . '&paction=display&order_id=' . urlencode($orderId)
-                . '&ph_error=inactive'
-            );
+            $this->jsRedirect($this->buyerPageUrl($order, 'display', 'inactive'));
         }
 
         if ($redirectUrl === 'ALREADY_PAID') {
-            $this->jsRedirect(
-                Uri::base()
-                . 'index.php?option=com_j2commerce&task=checkout.confirmPayment'
-                . '&orderpayment_type=' . $this->_name
-                . '&paction=display&order_id=' . urlencode($orderId)
-            );
+            $this->jsRedirect($this->buyerPageUrl($order, 'display'));
         }
 
         if ($redirectUrl === null || $redirectUrl === '') {
-            $this->jsRedirect(
-                Uri::base()
-                . 'index.php?option=com_j2commerce&task=checkout.confirmPayment'
-                . '&orderpayment_type=' . $this->_name
-                . '&paction=display&order_id=' . urlencode($orderId)
-                . '&ph_error=create_failed'
-            );
+            $this->jsRedirect($this->buyerPageUrl($order, 'display', 'create_failed'));
         }
 
         $this->syncPaymentStatus($order, 'pending', 0, '', 'PaymentInitiated', false);
@@ -1412,16 +1412,6 @@ JS;
         );
     }
 
-    private function getPayment(): Payment
-    {
-        if ($this->payment === null) {
-            $this->payment           = new Payment($this->pluginDispatcher, $this->pluginConfig);
-            $this->payment->_element = $this->_name;
-        }
-
-        return $this->payment;
-    }
-
     private function loadOrder(string $orderId)
     {
         if ($orderId === '') {
@@ -1441,6 +1431,131 @@ JS;
         }
 
         return $order;
+    }
+
+    /**
+     * The order named in the address of a buyer's page or action (the pay action, the result page, the cancel), when
+     * the address carries the proof that it came from that order's buyer (OrderProof), as every address made here for
+     * the buyer does. The proof does not depend on the session: the page works for a buyer whose session has ended, or
+     * in another browser. Without it the request ends here (refuseBuyerRequest), before the order is paid for, shown or
+     * changed.
+     */
+    private function loadBuyerOrder(string $page): object
+    {
+        $input   = Factory::getApplication()->getInput();
+        $orderId = $input->getString('order_id', '');
+        $orderId = is_string($orderId) ? $orderId : '';
+        $order   = $this->loadOrder($orderId);
+
+        if ($order === null || ($order->orderpayment_type ?? '') !== $this->_name) {
+            $this->refuseBuyerRequest($page, $orderId, $order === null ? 'no such order' : 'not an order of this payment method');
+        }
+
+        $result = OrderProof::check(
+            (string) $order->order_id,
+            (string) ($order->token ?? ''),
+            $this->siteSecret(),
+            $input->getString(OrderProof::PARAM, '')
+        );
+
+        if ($result !== OrderProof::VALID) {
+            // Without the site's secret or the order's token no proof is ever valid: the shop's fault, logged as an error.
+            $this->refuseBuyerRequest($page, $orderId, match ($result) {
+                OrderProof::NO_SITE_SECRET => 'the site has no secret, so no proof can be checked',
+                OrderProof::NO_ORDER_TOKEN => 'the order has no token, so no proof can be checked',
+                OrderProof::MISSING        => 'the proof is missing',
+                default                    => 'the proof is wrong',
+            }, in_array($result, [OrderProof::NO_SITE_SECRET, OrderProof::NO_ORDER_TOKEN], true) ? Log::ERROR : Log::WARNING);
+        }
+
+        return $order;
+    }
+
+    /**
+     * The answer to a buyer's page or action without its order's proof: HTTP 403 and a neutral page, which tells
+     * nothing of the order, not even whether there is one. The log line names the order and why, never the proof.
+     */
+    private function refuseBuyerRequest(string $page, string $orderId, string $reason, int $priority = Log::WARNING): never
+    {
+        $this->log('Buyer ' . $page . ' refused - ' . $reason . '. orderId=' . self::loggedOrderId($orderId), $priority);
+
+        http_response_code(403);
+        echo '<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="robots" content="noindex"></head>'
+            . '<body style="font-family:sans-serif">'
+            . '<p>' . htmlspecialchars(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_INVALID_LINK'), ENT_QUOTES, 'UTF-8') . '</p>'
+            . '<p><a href="' . htmlspecialchars(Uri::root(), ENT_QUOTES, 'UTF-8') . '">'
+            . htmlspecialchars(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_RETURN_TO_SHOP'), ENT_QUOTES, 'UTF-8') . '</a></p>'
+            . '</body></html>';
+        Factory::getApplication()->close();
+        exit;
+    }
+
+    /**
+     * True for an order that still waits for its payment: J2Commerce's New, or the pending status set here once a
+     * payment is started, and none of the statuses set here for a payment made, failed (a refund or a dispute is that
+     * too) or cancelled. A buyer's cancel changes no other order.
+     */
+    private function isAwaitingPayment(int $state): bool
+    {
+        $waiting = [self::J2COMMERCE_STATUS_NEW, (int) $this->params->get('payment_status_pending', 4)];
+        $settled = [
+            (int) $this->params->get('payment_status_success', 1),
+            (int) $this->params->get('payment_status_failed', 3),
+            (int) $this->params->get('payment_status_cancelled', 6),
+        ];
+
+        return in_array($state, $waiting, true) && !in_array($state, $settled, true);
+    }
+
+    /**
+     * The address of a buyer's page, J2Commerce's checkout.confirmPayment for this payment method: the result page
+     * (paction '' or display, ph_error when the payment could not be started) or the cancel. It names the order and
+     * carries its proof.
+     */
+    private function buyerPageUrl(object $order, string $paction = '', string $phError = ''): string
+    {
+        return Uri::base()
+            . 'index.php?option=com_j2commerce&task=checkout.confirmPayment'
+            . '&orderpayment_type=' . $this->_name
+            . ($paction !== '' ? '&paction=' . $paction : '')
+            . '&order_id=' . urlencode((string) $order->order_id)
+            . ($phError !== '' ? '&ph_error=' . $phError : '')
+            . '&' . OrderProof::PARAM . '=' . $this->orderProof($order);
+    }
+
+    /** The address of the pay action for an order (the pre-payment card's button and the retry), with its proof. */
+    private function payActionUrl(object $order): string
+    {
+        return Uri::base()
+            . 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce&format=raw'
+            . '&action=pay&order_id=' . urlencode((string) $order->order_id)
+            . '&' . OrderProof::PARAM . '=' . $this->orderProof($order);
+    }
+
+    /** The order's proof for the buyer's addresses: '' without the site's secret or the order's token. */
+    private function orderProof(object $order): string
+    {
+        return OrderProof::make((string) $order->order_id, (string) ($order->token ?? ''), $this->siteSecret());
+    }
+
+    /** Joomla's site secret (configuration.php), with which the buyer's proofs are made. */
+    private function siteSecret(): string
+    {
+        $secret = Factory::getApplication()->get('secret', '');
+
+        return is_string($secret) ? $secret : '';
+    }
+
+    /** The visitor's order id, for the log: its digits alone, so that no address can forge a line of the log. */
+    private static function loggedOrderId(mixed $value): string
+    {
+        return is_string($value) ? substr((string) preg_replace('/\D+/', '', $value), 0, 32) : '';
+    }
+
+    /** A word of the visitor's address (paction, ph_error), for the log: a short [a-z_] word, for the same reason. */
+    private static function loggedWord(mixed $value): string
+    {
+        return is_string($value) ? substr((string) preg_replace('/[^a-z_]+/', '', strtolower($value)), 0, 32) : '';
     }
 
     private function getExtensionId(): int
