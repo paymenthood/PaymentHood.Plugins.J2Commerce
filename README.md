@@ -95,6 +95,7 @@ src/Helper/AssetVersion.php        — the address of a stylesheet, script or im
 tests/webhook-order-check.php      — plain-PHP checks of the webhook and the buyer's pages (php tests/webhook-order-check.php; not installed)
 tests/asset-version-check.php      — every file the plugin serves carries its version (php tests/asset-version-check.php; not installed)
 tests/manifest-check.php           — the manifest names the website's update server (php tests/manifest-check.php; not installed)
+tests/admin-theme-check.php        — the admin cards are dark exactly where the admin is (php tests/admin-theme-check.php; not installed)
 layouts/field/{setupbutton,providers}.php
 tmpl/{prepayment,postpayment,message}.php
 language/en-GB/plg_j2commerce_payment_paymenthood.ini

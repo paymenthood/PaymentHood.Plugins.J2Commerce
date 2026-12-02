@@ -60,21 +60,19 @@ $connectedToHtml = $projectLabel !== ''
 ?>
 <style>
 .ph-logo-dk{display:none}.ph-logo-lt{display:block}
-@media(prefers-color-scheme:dark){.ph-logo-lt{display:none}.ph-logo-dk{display:block}}
-[data-bs-theme="dark"] .ph-logo-lt,.joomla-color-scheme-dark .ph-logo-lt{display:none}
-[data-bs-theme="dark"] .ph-logo-dk,.joomla-color-scheme-dark .ph-logo-dk{display:block}
+[data-bs-theme="dark"] .ph-logo-lt,[data-ph-dark] .ph-logo-lt{display:none}
+[data-bs-theme="dark"] .ph-logo-dk,[data-ph-dark] .ph-logo-dk{display:block}
 @keyframes ph-skeleton-shimmer{0%{background-position:200% 0}100%{background-position:-200% 0}}
 .ph-card-disconnected.ph-is-loading{position:relative;overflow:hidden}
 .ph-card-disconnected.ph-is-loading>*{opacity:0}
 .ph-card-disconnected.ph-is-loading::before{content:'';position:absolute;inset:0;z-index:2;background:linear-gradient(#e2e8f0 0 0) 1.15rem 1rem/148px 40px no-repeat,linear-gradient(#e2e8f0 0 0) 11.2rem 1.35rem/270px 16px no-repeat,linear-gradient(#e2e8f0 0 0) 1.15rem calc(100% - 3rem)/190px 38px no-repeat,linear-gradient(90deg,rgba(255,255,255,0) 0%,rgba(255,255,255,.72) 50%,rgba(255,255,255,0) 100%) 0 0/200% 100% no-repeat;animation:ph-skeleton-shimmer 1.15s ease-in-out infinite}
-[data-bs-theme="dark"] .ph-card-disconnected.ph-is-loading::before,.joomla-color-scheme-dark .ph-card-disconnected.ph-is-loading::before{background:linear-gradient(#334155 0 0) 1.15rem 1rem/148px 40px no-repeat,linear-gradient(#334155 0 0) 11.2rem 1.35rem/270px 16px no-repeat,linear-gradient(#334155 0 0) 1.15rem calc(100% - 3rem)/190px 38px no-repeat,linear-gradient(90deg,rgba(15,23,42,0) 0%,rgba(148,163,184,.24) 50%,rgba(15,23,42,0) 100%) 0 0/200% 100% no-repeat}
+[data-bs-theme="dark"] .ph-card-disconnected.ph-is-loading::before,[data-ph-dark] .ph-card-disconnected.ph-is-loading::before{background:linear-gradient(#334155 0 0) 1.15rem 1rem/148px 40px no-repeat,linear-gradient(#334155 0 0) 11.2rem 1.35rem/270px 16px no-repeat,linear-gradient(#334155 0 0) 1.15rem calc(100% - 3rem)/190px 38px no-repeat,linear-gradient(90deg,rgba(15,23,42,0) 0%,rgba(148,163,184,.24) 50%,rgba(15,23,42,0) 100%) 0 0/200% 100% no-repeat}
 .ph-connection-ids{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:.25rem 1rem;max-width:720px;margin:0 0 1rem;font-size:.875rem;color:#1e293b}
 .ph-connection-ids dt{font-weight:600}
 .ph-connection-ids dd{margin:0;font-family:monospace;overflow-wrap:anywhere}
 .ph-connection-actions{display:flex;flex-wrap:wrap;gap:.5rem}
 .ph-card-connected-title{min-width:0;overflow-wrap:anywhere}
-@media(prefers-color-scheme:dark){.ph-connection-ids{color:#e2e8f0}}
-[data-bs-theme="dark"] .ph-connection-ids,.joomla-color-scheme-dark .ph-connection-ids{color:#e2e8f0}
+[data-bs-theme="dark"] .ph-connection-ids,[data-ph-dark] .ph-connection-ids{color:#e2e8f0}
 </style>
 
 <?php if ($isLocalhost) : ?>

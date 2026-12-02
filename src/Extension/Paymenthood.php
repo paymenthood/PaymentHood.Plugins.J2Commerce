@@ -31,6 +31,7 @@ namespace J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Extension;
 
 use J2Commerce\Component\J2commerce\Administrator\Helper\OrderHistoryHelper;
 use J2Commerce\Component\J2commerce\Administrator\Library\Plugins\PluginLayoutTrait;
+use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Helper\AdminTheme;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Helper\AssetVersion;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ApiClient;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ConnectionStore;
@@ -259,18 +260,20 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
         // inline in the card body). Light variant (dark artwork) for light themes;
         // dark variant (light artwork) for Bootstrap / Joomla dark mode. The card is
         // J2Commerce's admin card, dark only where the admin is: Joomla 5.1 and later
-        // say so on <html> (data-bs-theme), and Joomla 4 has no dark admin. The
-        // system's dark mode alone put the light artwork on a light card there.
+        // say so on <html> (data-bs-theme), Joomla 5.0 through AdminTheme's script
+        // (data-ph-dark), and Joomla 4 has no dark admin. The system's dark mode alone
+        // put the light artwork on a light card there.
+        AdminTheme::register();
         Factory::getDocument()->addStyleDeclaration(
             '.ph-od-logo{height:52px;width:auto;max-width:230px;object-fit:contain;vertical-align:middle}'
             . '.ph-od-logo--dk{display:none}'
-            . '[data-bs-theme="dark"] .ph-od-logo--lt,.joomla-color-scheme-dark .ph-od-logo--lt{display:none}'
-            . '[data-bs-theme="dark"] .ph-od-logo--dk,.joomla-color-scheme-dark .ph-od-logo--dk{display:inline-block}'
+            . '[data-bs-theme="dark"] .ph-od-logo--lt,[data-ph-dark] .ph-od-logo--lt{display:none}'
+            . '[data-bs-theme="dark"] .ph-od-logo--dk,[data-ph-dark] .ph-od-logo--dk{display:inline-block}'
             . '.ph-od-sk{position:relative;overflow:hidden;display:inline-block;background:#e2e8f0;border-radius:6px;vertical-align:middle}'
             . '.ph-od-sk::after{content:"";position:absolute;inset:0;transform:translateX(-100%);background:linear-gradient(90deg,rgba(255,255,255,0),rgba(255,255,255,.65) 50%,rgba(255,255,255,0));animation:ph-od-sweep 1.2s infinite}'
             . '@keyframes ph-od-sweep{100%{transform:translateX(100%)}}'
-            . '[data-bs-theme="dark"] .ph-od-sk,.joomla-color-scheme-dark .ph-od-sk{background:#334155}'
-            . '[data-bs-theme="dark"] .ph-od-sk::after,.joomla-color-scheme-dark .ph-od-sk::after{background:linear-gradient(90deg,rgba(255,255,255,0),rgba(148,163,184,.28) 50%,rgba(255,255,255,0))}'
+            . '[data-bs-theme="dark"] .ph-od-sk,[data-ph-dark] .ph-od-sk{background:#334155}'
+            . '[data-bs-theme="dark"] .ph-od-sk::after,[data-ph-dark] .ph-od-sk::after{background:linear-gradient(90deg,rgba(255,255,255,0),rgba(148,163,184,.28) 50%,rgba(255,255,255,0))}'
         );
 
         $html = '<div id="ph-od-card" data-url="' . $safeInfo . '" class="j2c-detail-card-payment j2c-detail-card d-flex justify-content-between align-items-center flex-wrap gap-2 p-3 mb-3">'

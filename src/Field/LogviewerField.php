@@ -10,6 +10,7 @@ namespace J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Field;
 
 \defined('_JEXEC') or die;
 
+use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Helper\AdminTheme;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Helper\AssetVersion;
 use Joomla\CMS\Factory;
 use Joomla\CMS\Form\FormField;
@@ -61,6 +62,7 @@ class LogviewerField extends FormField
         $document = Factory::getApplication()->getDocument();
         $document->addStyleSheet(AssetVersion::url(self::STYLESHEET_PATH));
         $document->addScript(AssetVersion::url(self::SCRIPT_PATH));
+        AdminTheme::register();
         $loaded = true;
     }
 

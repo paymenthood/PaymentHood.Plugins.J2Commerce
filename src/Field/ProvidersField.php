@@ -11,6 +11,7 @@ namespace J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Field;
 \defined('_JEXEC') or die;
 
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Extension\Paymenthood;
+use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Helper\AdminTheme;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Helper\AssetVersion;
 use Joomla\CMS\Factory;
 use Joomla\CMS\Form\FormField;
@@ -62,6 +63,7 @@ class ProvidersField extends FormField
         $document->addStyleSheet(AssetVersion::url(self::SHARED_STYLESHEET_PATH));
         $document->addStyleSheet(AssetVersion::url(self::STYLESHEET_PATH));
         $document->addScript(AssetVersion::url(self::SHARED_SCRIPT_PATH));
+        AdminTheme::register();
         $loaded = true;
     }
 

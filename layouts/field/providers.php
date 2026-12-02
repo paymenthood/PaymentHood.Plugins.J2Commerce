@@ -17,7 +17,7 @@ $emptyText = htmlspecialchars((string) ($displayData['emptyText'] ?? ''), ENT_QU
 .ph-provider-item.ph-is-loading{position:relative}
 .ph-provider-item.ph-is-loading .ph-provider-art{opacity:0}
 .ph-provider-item.ph-is-loading::before{content:'';position:absolute;inset:10px 8px;border-radius:10px;background:#e2e8f0}
-[data-bs-theme="dark"] .ph-provider-item.ph-is-loading::before,.joomla-color-scheme-dark .ph-provider-item.ph-is-loading::before{background:#334155}
+[data-bs-theme="dark"] .ph-provider-item.ph-is-loading::before,[data-ph-dark] .ph-provider-item.ph-is-loading::before{background:#334155}
 .ph-providers-card.ph-is-loading .ph-providers-grid{opacity:1}
 </style>
 <!--

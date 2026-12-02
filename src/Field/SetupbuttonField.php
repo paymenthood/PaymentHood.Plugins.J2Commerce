@@ -20,6 +20,7 @@ namespace J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Field;
 \defined('_JEXEC') or die;
 
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Extension\Paymenthood;
+use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Helper\AdminTheme;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Helper\AssetVersion;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ConnectionStore;
 use Joomla\CMS\Factory;
@@ -188,6 +189,7 @@ class SetupbuttonField extends FormField
         $document = Factory::getApplication()->getDocument();
         $document->addStyleSheet(AssetVersion::url(self::STYLESHEET_PATH));
         $document->addScript(AssetVersion::url(self::SCRIPT_PATH));
+        AdminTheme::register();
         $loaded = true;
     }
 
