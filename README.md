@@ -91,7 +91,9 @@ src/Service/ApiClient.php          — calls to the PaymentHood APIs
 src/Service/ConnectionStore.php    — the connected project, its app ids, keys and secrets (kept outside the settings form)
 src/Service/OrderProof.php         — the proof of an order that the buyer's addresses carry
 src/Service/WebhookSignature.php   — the check of a webhook's signature
+src/Helper/AssetVersion.php        — the address of a stylesheet, script or image with its version (?v=)
 tests/webhook-order-check.php      — plain-PHP checks of the webhook and the buyer's pages (php tests/webhook-order-check.php; not installed)
+tests/asset-version-check.php      — every file the plugin serves carries its version (php tests/asset-version-check.php; not installed)
 layouts/field/{setupbutton,providers}.php
 tmpl/{prepayment,postpayment,message}.php
 language/en-GB/plg_j2commerce_payment_paymenthood.ini
@@ -117,14 +119,14 @@ images/logos/paymenthood-logo-{light,dark,plate}.png — plate: the light one on
 
 ## About PaymentHood
 
-[PaymentHood](https://www.paymenthood.com) is a payment orchestration platform that connects your store to 30+ payment providers through a single free, open-source plugin — with automatic routing, failover, webhook verification and server-side confirmation handled for you. Add or switch providers from a dashboard without touching code.
+[PaymentHood](https://www.paymenthood.com) is a payment orchestration platform that connects your store to 40+ payment providers through a single free, open-source plugin — with automatic routing, failover, webhook verification and server-side confirmation handled for you. Add or switch providers from a dashboard without touching code.
 
-- 🔌 **One integration, 30+ providers** — PayPal, Stripe, Adyen, Paystack, Razorpay, Binance Pay and more
+- 🔌 **One integration, 40+ providers** — PayPal, Stripe, Adyen, Paystack, Razorpay, Binance Pay and more
 - 🆓 **Free & open-source** — no per-transaction fee from PaymentHood; you pay only your provider's processing fees
 - 🔁 **Automatic routing & failover** between providers
 - 🛡️ **Signed webhooks + server-side verification** built in
 
-**Links:** [Website](https://www.paymenthood.com) · [J2Commerce integration](https://www.paymenthood.com/integrations/j2commerce/) · [Docs](https://docs.paymenthood.com) · [All integrations](https://www.paymenthood.com/integrations/) · [Create a free account](https://console.paymenthood.com/auth/signup)
+**Links:** [Website](https://www.paymenthood.com) · [J2Commerce integration](https://www.paymenthood.com/integrations/j2commerce/) · [Developers](https://www.paymenthood.com/developer/) · [All integrations](https://www.paymenthood.com/integrations/) · [Create a free account](https://www.paymenthood.com/pricing/)
 
 ## License
 

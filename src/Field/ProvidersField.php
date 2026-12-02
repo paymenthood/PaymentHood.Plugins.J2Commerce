@@ -11,13 +11,13 @@ namespace J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Field;
 \defined('_JEXEC') or die;
 
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Extension\Paymenthood;
+use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Helper\AssetVersion;
 use Joomla\CMS\Factory;
 use Joomla\CMS\Form\FormField;
 use Joomla\CMS\Http\HttpFactory;
 use Joomla\CMS\Language\Text;
 use Joomla\CMS\Layout\FileLayout;
 use Joomla\CMS\Log\Log;
-use Joomla\CMS\Uri\Uri;
 
 class ProvidersField extends FormField
 {
@@ -59,9 +59,9 @@ class ProvidersField extends FormField
         }
 
         $document = Factory::getApplication()->getDocument();
-        $document->addStyleSheet(Uri::root() . self::SHARED_STYLESHEET_PATH);
-        $document->addStyleSheet(Uri::root() . self::STYLESHEET_PATH);
-        $document->addScript(Uri::root() . self::SHARED_SCRIPT_PATH);
+        $document->addStyleSheet(AssetVersion::url(self::SHARED_STYLESHEET_PATH));
+        $document->addStyleSheet(AssetVersion::url(self::STYLESHEET_PATH));
+        $document->addScript(AssetVersion::url(self::SHARED_SCRIPT_PATH));
         $loaded = true;
     }
 

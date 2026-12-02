@@ -20,6 +20,7 @@ namespace J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Field;
 \defined('_JEXEC') or die;
 
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Extension\Paymenthood;
+use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Helper\AssetVersion;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ConnectionStore;
 use Joomla\CMS\Factory;
 use Joomla\CMS\Form\FormField;
@@ -60,9 +61,8 @@ class SetupbuttonField extends FormField
         $liveConnected    = $liveAppId !== '' && $liveToken !== '';
         $isConnected      = $sandboxConnected || $liveConnected;
 
-        $baseLogoUrl = Uri::root() . 'plugins/j2commerce/payment_paymenthood/images/logos/';
-        $logoLight   = $baseLogoUrl . 'paymenthood-logo-light.png';
-        $logoDark    = $baseLogoUrl . 'paymenthood-logo-dark.png';
+        $logoLight   = AssetVersion::url('plugins/j2commerce/payment_paymenthood/images/logos/paymenthood-logo-light.png');
+        $logoDark    = AssetVersion::url('plugins/j2commerce/payment_paymenthood/images/logos/paymenthood-logo-dark.png');
 
         $this->loadAssets();
 
@@ -186,8 +186,8 @@ class SetupbuttonField extends FormField
         }
 
         $document = Factory::getApplication()->getDocument();
-        $document->addStyleSheet(Uri::root() . self::STYLESHEET_PATH . '?v=1.0.0');
-        $document->addScript(Uri::root() . self::SCRIPT_PATH . '?v=1.0.0');
+        $document->addStyleSheet(AssetVersion::url(self::STYLESHEET_PATH));
+        $document->addScript(AssetVersion::url(self::SCRIPT_PATH));
         $loaded = true;
     }
 

@@ -31,6 +31,7 @@ namespace J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Extension;
 
 use J2Commerce\Component\J2commerce\Administrator\Helper\OrderHistoryHelper;
 use J2Commerce\Component\J2commerce\Administrator\Library\Plugins\PluginLayoutTrait;
+use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Helper\AssetVersion;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ApiClient;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ConnectionStore;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\OrderProof;
@@ -164,7 +165,7 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
         $image = (string) $this->params->get('display_image', '');
 
         if ($image === '') {
-            $image = Uri::root() . 'plugins/j2commerce/payment_paymenthood/images/logos/paymenthood-logo-plate.png';
+            $image = AssetVersion::url('plugins/j2commerce/payment_paymenthood/images/logos/paymenthood-logo-plate.png');
         }
 
         $result   = $event->getArgument('result', []);
@@ -248,9 +249,8 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
             . '&action=orderpaymentinfo&order_id=' . urlencode($orderId)
             . '&' . Session::getFormToken() . '=1';
 
-        $logoBase  = Uri::root() . 'plugins/j2commerce/payment_paymenthood/images/logos/';
-        $logoLight = htmlspecialchars($logoBase . 'paymenthood-logo-light.png', ENT_QUOTES, 'UTF-8');
-        $logoDark  = htmlspecialchars($logoBase . 'paymenthood-logo-dark.png', ENT_QUOTES, 'UTF-8');
+        $logoLight = htmlspecialchars(AssetVersion::url('plugins/j2commerce/payment_paymenthood/images/logos/paymenthood-logo-light.png'), ENT_QUOTES, 'UTF-8');
+        $logoDark  = htmlspecialchars(AssetVersion::url('plugins/j2commerce/payment_paymenthood/images/logos/paymenthood-logo-dark.png'), ENT_QUOTES, 'UTF-8');
         $safeInfo  = htmlspecialchars($infoUrl, ENT_QUOTES, 'UTF-8');
         $idLabel   = htmlspecialchars(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_PAYMENT_ID'), ENT_QUOTES, 'UTF-8');
         $viewLabel = htmlspecialchars(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_VIEW_IN_CONSOLE'), ENT_QUOTES, 'UTF-8');
@@ -1811,7 +1811,7 @@ JS;
         $logoPng = dirname(__DIR__, 2) . '/images/logos/paymenthood-logo-dark.png';
         $logoUrl = is_file($logoPng)
             ? 'data:image/png;base64,' . base64_encode(file_get_contents($logoPng))
-            : htmlspecialchars(Uri::root() . 'plugins/j2commerce/payment_paymenthood/images/logos/paymenthood-logo-dark.png', ENT_QUOTES, 'UTF-8');
+            : htmlspecialchars(AssetVersion::url('plugins/j2commerce/payment_paymenthood/images/logos/paymenthood-logo-dark.png'), ENT_QUOTES, 'UTF-8');
 
         $css = '<style>'
             . '#ph-wrap{max-width:460px;margin:32px auto;padding:0 16px;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}'

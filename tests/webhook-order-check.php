@@ -20,8 +20,10 @@ if (PHP_SAPI !== 'cli') {
 }
 
 define('_JEXEC', 1);
+define('JPATH_ROOT', __DIR__ . '/no-site-here');
 
 require __DIR__ . '/support/fake-joomla.php';
+require __DIR__ . '/../src/Helper/AssetVersion.php';
 require __DIR__ . '/../src/Service/ConnectionStore.php';
 require __DIR__ . '/../src/Service/ApiClient.php';
 require __DIR__ . '/../src/Service/OrderProof.php';
