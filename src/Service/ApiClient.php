@@ -23,7 +23,7 @@ final class ApiClient
     private $logger;
 
     /**
-     * @param string   $appApiUrl     Base URL for the app/license API (PAYMENT_APP_API_URL).
+     * @param string   $appApiUrl     Base URL for the app/project API (PAYMENT_APP_API_URL).
      * @param string   $paymentApiUrl Base URL for the payment API (PAYMENT_API_URL).
      * @param string   $appId         Active app id (sandbox or live).
      * @param string   $token         Active bearer token (sandbox or live).
@@ -329,21 +329,21 @@ final class ApiClient
     }
 
     // -----------------------------------------------------------------------
-    // Connecting the shop to a license
+    // Connecting the shop to a project
     // -----------------------------------------------------------------------
 
     /**
-     * Trade a license's connection code for the license's two apps and a key of each:
-     * POST /api/licenses/{licenseId}/connections, the code as the bearer token, the code verifier in the body.
+     * Trade a project's connection code for the project's two apps and a key of each:
+     * POST /api/projects/{projectId}/connections, the code as the bearer token, the code verifier in the body.
      *
      * Neither the code, the verifier nor the answer is logged: the answer holds the apps' keys.
      *
-     * @return array{status:int, answer:mixed, licenseClosed:bool} status is the HTTP status, or 0 when Paymenthood
+     * @return array{status:int, answer:mixed, projectClosed:bool} status is the HTTP status, or 0 when Paymenthood
      *         could not be reached; answer is the decoded body of a 200, null otherwise.
      */
-    public function connectLicense(string $licenseId, string $authorizationCode, string $codeVerifier): array
+    public function connectProject(string $projectId, string $authorizationCode, string $codeVerifier): array
     {
-        $apiUrl = rtrim($this->appApiUrl, '/') . '/api/licenses/' . urlencode($licenseId) . '/connections';
+        $apiUrl = rtrim($this->appApiUrl, '/') . '/api/projects/' . urlencode($projectId) . '/connections';
 
         try {
             $response = HttpFactory::getHttp()->post(
@@ -357,9 +357,9 @@ final class ApiClient
                 30
             );
         } catch (\Throwable $e) {
-            $this->log('connectLicense: ' . get_class($e) . ' - ' . $e->getMessage(), Log::ERROR);
+            $this->log('connectProject: ' . get_class($e) . ' - ' . $e->getMessage(), Log::ERROR);
 
-            return ['status' => 0, 'answer' => null, 'licenseClosed' => false];
+            return ['status' => 0, 'answer' => null, 'projectClosed' => false];
         }
 
         $status   = (int) $response->code;
@@ -369,7 +369,7 @@ final class ApiClient
         return [
             'status'        => $status,
             'answer'        => $status === 200 ? $body : null,
-            'licenseClosed' => $status === 400 && is_string($typeName) && str_ends_with($typeName, 'LicenseClosedException'),
+            'projectClosed' => $status === 400 && is_string($typeName) && str_ends_with($typeName, 'ProjectClosedException'),
         ];
     }
 

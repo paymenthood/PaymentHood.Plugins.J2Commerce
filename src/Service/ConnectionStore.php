@@ -1,6 +1,6 @@
 <?php
 /**
- * Where the shop's connection to a PaymentHood license is kept: the license's id and name and, for its live app and
+ * Where the shop's connection to a PaymentHood project is kept: the project's id and name and, for its live app and
  * its sandbox app, the app id, the API key, PaymentHood's webhook signing secret and the plugin's own webhook token.
  *
  * It is the `custom_data` column of the plugin's row in #__extensions, and NOT the plugin's params. The params belong
@@ -24,8 +24,8 @@ final class ConnectionStore
 {
     /** The values of a connection, all strings. They are stored together and removed together. */
     public const FIELDS = [
-        'license_id',
-        'license_name',
+        'project_id',
+        'project_name',
         'sandbox_app_id',
         'sandbox_token',
         'sandbox_webhook_signing_secret',
@@ -44,7 +44,7 @@ final class ConnectionStore
      * FIELDS it is moved to.
      */
     private const LEGACY_PARAMS = [
-        'license_id',
+        'project_id',
         'sandbox_app_id',
         'sandbox_token',
         'sandbox_webhook_secret',
@@ -122,7 +122,7 @@ final class ConnectionStore
 
     /**
      * Carry over the connection that an earlier version of the plugin kept in the params, when nothing is stored
-     * here yet. Only a whole one is moved: both apps, each with its id and its key. The license's name was never
+     * here yet. Only a whole one is moved: both apps, each with its id and its key. The project's name was never
      * kept and stays empty, as do PaymentHood's signing secrets. One statement puts the connection into
      * `custom_data` and takes the old values out of the params, so the connection is never in neither place. Old
      * values that are not a whole connection are only taken out.

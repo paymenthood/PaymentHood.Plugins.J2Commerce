@@ -17,7 +17,7 @@ A standard Joomla 4 / 5 / 6 payment plugin that integrates **Paymenthood** hoste
 - Hosted-page checkout — PCI-friendly redirect flow.
 - Multi-provider grid rendered on the J2Commerce payment page.
 - Sandbox + Live credentials stored side-by-side; switch with one toggle.
-- One-click connect to a PaymentHood license — no manual API keys, and no key ever shown in the settings page.
+- One-click connect to a PaymentHood project — no manual API keys, and no key ever shown in the settings page.
 - Server-to-server webhook, checked by its `Bearer` token and by PaymentHood's signature (Standard Webhooks).
 - The buyer's pages act on an order only for its buyer: their addresses carry a proof of the order, made with the site's secret.
 - Idempotent order-status sync (webhook + return-page fallback).
@@ -43,15 +43,15 @@ A standard Joomla 4 / 5 / 6 payment plugin that integrates **Paymenthood** hoste
 
 1. Open the plugin settings as an administrator who may edit plugins.
 2. Click **Connect to Paymenthood** in the Paymenthood card. Your browser goes to the PaymentHood console.
-3. Sign in there, choose the license this shop belongs to (or make your first one) and confirm. A license is one live app and one sandbox app.
-4. The console sends you back to the plugin settings, which now show **Connected to license** and the license's name, with the license id, the live app id and the sandbox app id. Your server fetches the two apps' keys itself and registers the webhook token with PaymentHood; the keys are stored on the server and never appear in the page.
+3. Sign in there, choose the project this shop belongs to (or make your first one) and confirm. A project is one live app and one sandbox app.
+4. The console sends you back to the plugin settings, which now show **Connected to project** and the project's name, with the project id, the live app id and the sandbox app id. Your server fetches the two apps' keys itself and registers the webhook token with PaymentHood; the keys are stored on the server and never appear in the page.
 5. Toggle **Sandbox mode** to switch environments. Connecting never changes this switch.
 6. (Optional) Map order statuses for *success / pending / failed / cancelled*.
 7. (Optional) Restrict by geo-zone or subtotal limits.
 
-**Connect to another license** runs the same steps again and puts the license you choose in place of the connected one. **Disconnect** removes the stored connection: the shop then takes no PaymentHood payments until it is connected again.
+**Connect to another project** runs the same steps again and puts the project you choose in place of the connected one. **Disconnect** removes the stored connection: the shop then takes no PaymentHood payments until it is connected again.
 
-> **Good to know:** the administrator must be served over HTTPS to connect (plain HTTP works only on `localhost` and `127.0.0.1`). A connect must be finished within 15 minutes, in the browser session that started it. A connection made by an earlier build of the plugin is carried over by an update: the shop stays connected, and the card shows the license by its id until you connect again.
+> **Good to know:** the administrator must be served over HTTPS to connect (plain HTTP works only on `localhost` and `127.0.0.1`). A connect must be finished within 15 minutes, in the browser session that started it. A connection made by an earlier build of the plugin is carried over by an update: the shop stays connected, and the card shows the project by its id until you connect again.
 
 ## Webhook
 
@@ -68,7 +68,7 @@ The secret is generated and registered automatically each time the shop is conne
 
 A webhook that fails either check gets HTTP 401, and no order is read or changed; the log says why, without the secret, the headers or the body. Only then does the handler call Paymenthood's `GET /api/apps/{appId}/payments/referenceId:{orderId}` for authoritative state and update the order — idempotently.
 
-A shop connected by an earlier version of the plugin has no signing secret stored: its webhooks are checked by the token alone, and the log says so each time, until it is connected again (**Connect to another license**, the same license). A secret rotated at the PaymentHood console makes every webhook fail the same way until the shop connects again.
+A shop connected by an earlier version of the plugin has no signing secret stored: its webhooks are checked by the token alone, and the log says so each time, until it is connected again (**Connect to another project**, the same project). A secret rotated at the PaymentHood console makes every webhook fail the same way until the shop connects again.
 
 ## Buyer's pages
 
@@ -88,7 +88,7 @@ services/provider.php              — DI service provider
 src/Extension/Paymenthood.php
 src/Field/{Setupbutton,Providers,Logviewer}Field.php
 src/Service/ApiClient.php          — calls to the PaymentHood APIs
-src/Service/ConnectionStore.php    — the connected license, its app ids, keys and secrets (kept outside the settings form)
+src/Service/ConnectionStore.php    — the connected project, its app ids, keys and secrets (kept outside the settings form)
 src/Service/OrderProof.php         — the proof of an order that the buyer's addresses carry
 src/Service/WebhookSignature.php   — the check of a webhook's signature
 tests/webhook-order-check.php      — plain-PHP checks of the webhook and the buyer's pages (php tests/webhook-order-check.php; not installed)

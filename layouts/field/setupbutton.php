@@ -1,7 +1,7 @@
 <?php
 /**
- * Setup button field layout — renders the Connect card, or the connected license with its ids, the Sandbox and Live
- * gateway cards, "Connect to another license" and "Disconnect".
+ * Setup button field layout — renders the Connect card, or the connected project with its ids, the Sandbox and Live
+ * gateway cards, "Connect to another project" and "Disconnect".
  *
  * The buttons that connect or disconnect carry their action's address in data-ph-post. The script at the end sends
  * each as a POST of its own with Joomla's form token: this markup sits inside the settings form, which cannot hold
@@ -17,8 +17,8 @@ $isLocalhost     = !empty($displayData['isLocalhost']);
 $connectUrl      = (string) ($displayData['connectUrl'] ?? '');
 $disconnectUrl   = (string) ($displayData['disconnectUrl'] ?? '');
 $formToken       = (string) ($displayData['formToken'] ?? '');
-$licenseName     = (string) ($displayData['licenseName'] ?? '');
-$licenseId       = (string) ($displayData['licenseId'] ?? '');
+$projectName     = (string) ($displayData['projectName'] ?? '');
+$projectId       = (string) ($displayData['projectId'] ?? '');
 $liveAppId       = (string) ($displayData['liveAppId'] ?? '');
 $sandboxAppId    = (string) ($displayData['sandboxAppId'] ?? '');
 $logoLight       = (string) ($displayData['logoLight'] ?? '');
@@ -30,11 +30,11 @@ $connectText           = (string) ($text['connect'] ?? 'Connect');
 $manageText            = (string) ($text['manage'] ?? 'Manage Gateways');
 $setupText             = (string) ($text['setup'] ?? 'Complete Setup');
 $connectedText         = (string) ($text['connected'] ?? 'Connected');
-$connectedToText       = (string) ($text['connectedTo'] ?? 'Connected to license %s');
-$licenseIdText         = (string) ($text['licenseId'] ?? 'License ID');
+$connectedToText       = (string) ($text['connectedTo'] ?? 'Connected to project %s');
+$projectIdText         = (string) ($text['projectId'] ?? 'Project ID');
 $liveAppIdText         = (string) ($text['liveAppId'] ?? 'Live app ID');
 $sandboxAppIdText      = (string) ($text['sandboxAppId'] ?? 'Sandbox app ID');
-$connectAnotherText    = (string) ($text['connectAnother'] ?? 'Connect to another license');
+$connectAnotherText    = (string) ($text['connectAnother'] ?? 'Connect to another project');
 $disconnectText        = (string) ($text['disconnect'] ?? 'Disconnect');
 $disconnectConfirmText = (string) ($text['disconnectConfirm'] ?? 'Disconnect this shop from PaymentHood?');
 $notConnectedText      = (string) ($text['notConnected'] ?? 'Not connected');
@@ -47,13 +47,13 @@ $disconnectUrlEscaped = htmlspecialchars($disconnectUrl, ENT_QUOTES, 'UTF-8');
 $logoLightEscaped     = htmlspecialchars($logoLight, ENT_QUOTES, 'UTF-8');
 $logoDarkEscaped      = htmlspecialchars($logoDark, ENT_QUOTES, 'UTF-8');
 
-// "Connected to license {name}", the name in bold. A connection carried over from an earlier version of the plugin
-// has no name and shows by its license id: "Connected to license {id}". With neither, the card says "Connected".
-$licenseLabel    = $licenseName !== '' ? $licenseName : $licenseId;
-$connectedToHtml = $licenseLabel !== ''
+// "Connected to project {name}", the name in bold. A connection carried over from an earlier version of the plugin
+// has no name and shows by its project id: "Connected to project {id}". With neither, the card says "Connected".
+$projectLabel    = $projectName !== '' ? $projectName : $projectId;
+$connectedToHtml = $projectLabel !== ''
     ? str_replace(
         '%s',
-        '<strong>' . htmlspecialchars($licenseLabel, ENT_QUOTES, 'UTF-8') . '</strong>',
+        '<strong>' . htmlspecialchars($projectLabel, ENT_QUOTES, 'UTF-8') . '</strong>',
         htmlspecialchars($connectedToText, ENT_QUOTES, 'UTF-8')
     )
     : htmlspecialchars($connectedText, ENT_QUOTES, 'UTF-8');
@@ -128,9 +128,9 @@ $connectedToHtml = $licenseLabel !== ''
     </div>
     <div class="card-body ph-card-connected-body">
 <dl class="ph-connection-ids">
-<?php if ($licenseId !== '') : ?>
-    <dt><?= htmlspecialchars($licenseIdText, ENT_QUOTES, 'UTF-8'); ?></dt>
-    <dd><?= htmlspecialchars($licenseId, ENT_QUOTES, 'UTF-8'); ?></dd>
+<?php if ($projectId !== '') : ?>
+    <dt><?= htmlspecialchars($projectIdText, ENT_QUOTES, 'UTF-8'); ?></dt>
+    <dd><?= htmlspecialchars($projectId, ENT_QUOTES, 'UTF-8'); ?></dd>
 <?php endif; ?>
     <dt><?= htmlspecialchars($liveAppIdText, ENT_QUOTES, 'UTF-8'); ?></dt>
     <dd><?= htmlspecialchars($liveAppId, ENT_QUOTES, 'UTF-8'); ?></dd>
@@ -249,7 +249,7 @@ $connectedToHtml = $licenseLabel !== ''
         settle(visibleLogo(card),release);
         window.setTimeout(release,2500);
     });
-    // Connect, "Connect to another license" and Disconnect — each is sent as a POST of its own, with Joomla's form
+    // Connect, "Connect to another project" and Disconnect — each is sent as a POST of its own, with Joomla's form
     // token and nothing of the settings form. One press sends one request.
     var token=<?= json_encode($formToken, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
     var buttons=document.querySelectorAll('[data-ph-post]');

@@ -79,8 +79,8 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
     /** J2Commerce's own New status (its core row J2COMMERCE_NEW), which an order has until a payment is started. */
     private const J2COMMERCE_STATUS_NEW = 5;
 
-    /** The stored connection to a license, read once per request (see connection()). */
-    private ?array $licenseConnection = null;
+    /** The stored connection to a project, read once per request (see connection()). */
+    private ?array $projectConnection = null;
 
     public function __construct(
         DispatcherInterface $dispatcher,
@@ -673,7 +673,7 @@ JS);
     {
         if ($signingSecret === '') {
             $this->log('Webhook signature not checked - no signing secret is stored for the ' . $mode . ' app, so only'
-                . ' its bearer token was checked. Connecting again (Connect to another license, the same license)'
+                . ' its bearer token was checked. Connecting again (Connect to another project, the same project)'
                 . ' fetches the secret.', Log::WARNING);
 
             return true;
@@ -698,7 +698,7 @@ JS);
         $this->log('Webhook rejected - signature ' . $result . match ($result) {
             WebhookSignature::OUTSIDE_WINDOW => ': the shop\'s clock minus the signed time is ' . $clockDifference . ' s.',
             WebhookSignature::MISMATCH       => '. A signing secret rotated at the PaymentHood console makes every webhook'
-                . ' fail like this until the shop is connected again (Connect to another license, the same license).',
+                . ' fail like this until the shop is connected again (Connect to another project, the same project).',
             default                          => '.',
         }, Log::WARNING);
 
@@ -806,7 +806,7 @@ JS);
     }
 
     // -----------------------------------------------------------------------
-    // Connecting the shop to a Paymenthood license (administrator only)
+    // Connecting the shop to a Paymenthood project (administrator only)
     //
     // com_ajax has no access control of its own: it runs in the site and in the
     // administrator application, and for a visitor who is not logged in too. So
@@ -814,7 +814,7 @@ JS);
     // -----------------------------------------------------------------------
 
     /**
-     * Start of a connect: the administrator pressed Connect, or "Connect to another license", on the settings page.
+     * Start of a connect: the administrator pressed Connect, or "Connect to another project", on the settings page.
      *
      * A POST with Joomla's form token. It makes the state and the code verifier, keeps them in the administrator's
      * session as the pending connect, and sends the browser to the Paymenthood console with the verifier's challenge.
@@ -866,10 +866,10 @@ JS);
     }
 
     /**
-     * End of a connect: Paymenthood sent the browser back with the license the merchant chose and a code for it.
+     * End of a connect: Paymenthood sent the browser back with the project the merchant chose and a code for it.
      *
      * The checks are made in this order, and each one that fails ends the request with nothing stored. The connection
-     * is stored whole, in one statement, and only after Paymenthood has answered with both apps of the license.
+     * is stored whole, in one statement, and only after Paymenthood has answered with both apps of the project.
      */
     private function handleAjaxConnectCallback(): void
     {
@@ -912,41 +912,41 @@ JS);
             $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_CANCELLED'), 'warning');
         }
 
-        // 4. A license id that is a GUID, and a code. The code goes into a request header, so it may hold no
+        // 4. A project id that is a GUID, and a code. The code goes into a request header, so it may hold no
         //    whitespace and no control character.
-        $licenseId         = $this->getConnectParameter('licenseId');
+        $projectId         = $this->getConnectParameter('projectId');
         $authorizationCode = $this->getConnectParameter('authorizationCode');
 
         if (
-            preg_match('/^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/D', $licenseId) !== 1
+            preg_match('/^[0-9a-fA-F]{8}-([0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/D', $projectId) !== 1
             || $authorizationCode === ''
             || preg_match('/[\x00-\x20\x7f]/', $authorizationCode) === 1
             || $codeVerifier === ''
         ) {
-            $this->log('Connect: callback refused - no license id or no authorization code.', Log::WARNING);
+            $this->log('Connect: callback refused - no project id or no authorization code.', Log::WARNING);
             $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_MISSING_CODE'), 'error');
         }
 
         $api        = $this->api();
-        $result     = $api->connectLicense($licenseId, $authorizationCode, $codeVerifier);
-        $connection = $result['status'] === 200 ? $this->buildConnection($licenseId, $result['answer']) : null;
+        $result     = $api->connectProject($projectId, $authorizationCode, $codeVerifier);
+        $connection = $result['status'] === 200 ? $this->buildConnection($projectId, $result['answer']) : null;
 
         if ($connection === null) {
-            $this->log('Connect: failed. licenseId=' . $licenseId . ' http=' . $result['status'], Log::ERROR);
+            $this->log('Connect: failed. projectId=' . $projectId . ' http=' . $result['status'], Log::ERROR);
             $this->endConnectRequest(
                 match (true) {
                     $result['status'] === 0   => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_UNREACHABLE'),
                     $result['status'] === 200 => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_UNEXPECTED_ANSWER'),
                     $result['status'] === 401 => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_CODE_EXPIRED'),
                     $result['status'] === 403 => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_REFUSED'),
-                    $result['licenseClosed']  => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_LICENSE_CLOSED'),
+                    $result['projectClosed']  => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_PROJECT_CLOSED'),
                     default                   => Text::sprintf('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_FAILED', $result['status']),
                 },
                 'error'
             );
         }
 
-        // Everything of the connection at once, in place of the license that was connected before. The sandbox switch
+        // Everything of the connection at once, in place of the project that was connected before. The sandbox switch
         // is a setting of the shop and is left as it is.
         try {
             $this->connectionStore()->save($connection);
@@ -956,7 +956,7 @@ JS);
             $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_STORE_ERROR'), 'error');
         }
 
-        $this->log('Connect: connected. licenseId=' . $connection['license_id']
+        $this->log('Connect: connected. projectId=' . $connection['project_id']
             . ' liveAppId=' . $connection['live_app_id'] . ' sandboxAppId=' . $connection['sandbox_app_id']);
 
         // As before: each app is told the token to send with its webhooks.
@@ -978,7 +978,7 @@ JS);
         $this->endConnectRequest(
             Text::sprintf(
                 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_SUCCESS',
-                htmlspecialchars($connection['license_name'], ENT_QUOTES, 'UTF-8')
+                htmlspecialchars($connection['project_name'], ENT_QUOTES, 'UTF-8')
             ),
             'message'
         );
@@ -1001,7 +1001,7 @@ JS);
             $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_TOKEN_ERROR'), 'error');
         }
 
-        $licenseId = $this->connection()['license_id'];
+        $projectId = $this->connection()['project_id'];
 
         try {
             $this->connectionStore()->clear();
@@ -1013,22 +1013,22 @@ JS);
         // A connect that was started and not finished must not bring a connection back after this.
         $app->getSession()->remove(self::PENDING_CONNECT_KEY);
 
-        $this->log('Disconnected. licenseId=' . $licenseId . ' userId=' . (int) $app->getIdentity()->id);
+        $this->log('Disconnected. projectId=' . $projectId . ' userId=' . (int) $app->getIdentity()->id);
         $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISCONNECT_SUCCESS'), 'message');
     }
 
     /**
-     * The connection to store, made of Paymenthood's answer to a connect. Null unless the answer is whole: the license
+     * The connection to store, made of Paymenthood's answer to a connect. Null unless the answer is whole: the project
      * that was asked for, with exactly one live app and one sandbox app, each with its id and its key.
      *
      * @return array<string, string>|null Every one of ConnectionStore::FIELDS.
      */
-    private function buildConnection(string $licenseId, mixed $answer): ?array
+    private function buildConnection(string $projectId, mixed $answer): ?array
     {
         if (
             !is_array($answer)
-            || !is_string($answer['licenseId'] ?? null)
-            || strcasecmp($answer['licenseId'], $licenseId) !== 0
+            || !is_string($answer['projectId'] ?? null)
+            || strcasecmp($answer['projectId'], $projectId) !== 0
             || !is_array($answer['apps'] ?? null)
             || count($answer['apps']) !== 2
         ) {
@@ -1036,8 +1036,8 @@ JS);
         }
 
         $connection = [
-            'license_id'   => $answer['licenseId'],
-            'license_name' => is_string($answer['licenseName'] ?? null) ? $answer['licenseName'] : '',
+            'project_id'   => $answer['projectId'],
+            'project_name' => is_string($answer['projectName'] ?? null) ? $answer['projectName'] : '',
         ];
 
         foreach ($answer['apps'] as $app) {
@@ -1064,7 +1064,7 @@ JS);
             $connection[$mode . '_webhook_signing_secret'] = is_string($secret) ? $secret : '';
 
             // The plugin's own token, which the app sends with its webhooks. A new one is made at every connect, so
-            // a license's apps are never given the token that was made for another license's.
+            // a project's apps are never given the token that was made for another project's.
             $connection[$mode . '_webhook_secret'] = bin2hex(random_bytes(32));
         }
 
@@ -1367,23 +1367,23 @@ JS;
     }
 
     /**
-     * The stored connection to a Paymenthood license, read once per request. Every value is '' when the shop is not
+     * The stored connection to a Paymenthood project, read once per request. Every value is '' when the shop is not
      * connected, and when the connection cannot be read: the plugin then takes no payments.
      *
      * @return array<string, string> Every one of ConnectionStore::FIELDS.
      */
     private function connection(): array
     {
-        if ($this->licenseConnection === null) {
+        if ($this->projectConnection === null) {
             try {
-                $this->licenseConnection = $this->connectionStore()->load();
+                $this->projectConnection = $this->connectionStore()->load();
             } catch (\Throwable $e) {
                 $this->log('The stored connection could not be read (' . get_class($e) . ').', Log::ERROR);
-                $this->licenseConnection = array_fill_keys(ConnectionStore::FIELDS, '');
+                $this->projectConnection = array_fill_keys(ConnectionStore::FIELDS, '');
             }
         }
 
-        return $this->licenseConnection;
+        return $this->projectConnection;
     }
 
     private function connectionStore(): ConnectionStore

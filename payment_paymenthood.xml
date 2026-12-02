@@ -46,7 +46,7 @@
                        description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISPLAY_NAME_DESC"
                        default="PaymentHood" />
 
-                <!-- The connection to a Paymenthood license (license id, app ids, keys, secrets) is no field of this
+                <!-- The connection to a Paymenthood project (project id, app ids, keys, secrets) is no field of this
                      form: it is kept outside the params (src/Service/ConnectionStore.php), so it is never printed in
                      the page or posted, and a Save of these settings leaves it as it is. -->
 

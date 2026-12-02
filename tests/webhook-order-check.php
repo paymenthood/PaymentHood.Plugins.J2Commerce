@@ -42,7 +42,7 @@ const TOKEN_B     = '9a8b7c6d5e4f40312a1b2c3d4e5f6a7b';
 const TOKEN_C     = '0f1e2d3c4b5a49687766554433221100';
 const WRONG_PROOF = 'c0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ffeec0ff';
 
-// The two apps of the connected license: the plugin's own webhook token of each, and PaymentHood's signing secret.
+// The two apps of the connected project: the plugin's own webhook token of each, and PaymentHood's signing secret.
 const SANDBOX_TOKEN          = 'aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11';
 const LIVE_TOKEN             = 'bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22bb22';
 const SANDBOX_SIGNING_SECRET = 'whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw';
@@ -57,8 +57,8 @@ const PARAMS = [
 ];
 
 const CONNECTION = [
-    'license_id'                     => '5f0c9a1e-2b3c-4d5e-8f90-a1b2c3d4e5f6',
-    'license_name'                   => 'Shop A',
+    'project_id'                     => '5f0c9a1e-2b3c-4d5e-8f90-a1b2c3d4e5f6',
+    'project_name'                   => 'Shop A',
     'sandbox_app_id'                 => 'sandboxapp',
     'sandbox_token'                  => 'sandbox.api.key',
     'sandbox_webhook_signing_secret' => SANDBOX_SIGNING_SECRET,
@@ -522,7 +522,7 @@ check('no signing secret stored (a connection carried over): the token alone let
     && stateOf($state, ORDER_A) === 1 && clean($state));
 check('and the log says signatures are not checked, and that connecting again fetches the secret', count(logsWith($state,
     'Webhook signature not checked - no signing secret is stored for the sandbox app')) === 1
-    && count(logsWith($state, 'Connecting again (Connect to another license, the same license) fetches the secret')) === 1);
+    && count(logsWith($state, 'Connecting again (Connect to another project, the same project) fetches the secret')) === 1);
 $state = webhook(['HTTP_AUTHORIZATION' => 'Bearer ' . LIVE_TOKEN], $hook, $carriedOver);
 check('but never without its token', $state['status'] === 401 && $state['orderLoads'] === [] && clean($state));
 

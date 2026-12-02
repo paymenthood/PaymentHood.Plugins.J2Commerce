@@ -1,7 +1,7 @@
 <?php
 /**
  * SetupbuttonField — renders the Paymenthood connection card of the plugin's settings page: the Connect button, or
- * the connected license with its ids, the Sandbox and Live gateway cards, "Connect to another license" and
+ * the connected project with its ids, the Sandbox and Live gateway cards, "Connect to another project" and
  * "Disconnect".
  *
  * It only reads and renders. The buttons post to the plugin's administrator-only com_ajax actions (see
@@ -78,8 +78,8 @@ class SetupbuttonField extends FormField
             'connectUrl'    => Uri::base() . Paymenthood::CONNECT_ACTION_URL . 'connect',
             'disconnectUrl' => Uri::base() . Paymenthood::CONNECT_ACTION_URL . 'disconnect',
             'formToken'     => Session::getFormToken(),
-            'licenseName'   => $connection['license_name'],
-            'licenseId'     => $connection['license_id'],
+            'projectName'   => $connection['project_name'],
+            'projectId'     => $connection['project_id'],
             'liveAppId'     => $liveAppId,
             'sandboxAppId'  => $sandboxAppId,
             'logoLight'     => $logoLight,
@@ -103,8 +103,8 @@ class SetupbuttonField extends FormField
                 'manage'            => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_GATEWAYS_MANAGE'),
                 'setup'             => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_GATEWAYS_SETUP'),
                 'connected'         => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_CONNECTED'),
-                'connectedTo'       => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECTED_TO_LICENSE'),
-                'licenseId'         => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_LICENSE_ID'),
+                'connectedTo'       => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECTED_TO_PROJECT'),
+                'projectId'         => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_PROJECT_ID'),
                 'liveAppId'         => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_LIVE_APP_ID'),
                 'sandboxAppId'      => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_SANDBOX_APP_ID'),
                 'connectAnother'    => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_ANOTHER'),
