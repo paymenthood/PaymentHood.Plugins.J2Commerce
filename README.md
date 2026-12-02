@@ -94,6 +94,7 @@ src/Service/WebhookSignature.php   — the check of a webhook's signature
 src/Helper/AssetVersion.php        — the address of a stylesheet, script or image with its version (?v=)
 tests/webhook-order-check.php      — plain-PHP checks of the webhook and the buyer's pages (php tests/webhook-order-check.php; not installed)
 tests/asset-version-check.php      — every file the plugin serves carries its version (php tests/asset-version-check.php; not installed)
+tests/manifest-check.php           — the manifest names the website's update server (php tests/manifest-check.php; not installed)
 layouts/field/{setupbutton,providers}.php
 tmpl/{prepayment,postpayment,message}.php
 language/en-GB/plg_j2commerce_payment_paymenthood.ini
@@ -116,6 +117,16 @@ images/logos/paymenthood-logo-{light,dark,plate}.png — plate: the light one on
 | `onJ2CommerceProcessWebhook`            | Server-to-server IPN                                                            |
 | `onAjaxPaymenthood`                     | Connect / disconnect (admin only), checkout-methods JSON, pay redirect, webhook |
 | `onBeforeRender`                        | Inject the provider-icon strip at checkout                                      |
+
+## Releasing
+
+A release raises `<version>` in `payment_paymenthood.xml`, tags the commit `v<version>` and attaches the plugin's zip, `paymenthood-j2commerece.zip`, to its GitHub release; the zip is the tagged files without `tests/`:
+
+```
+git archive --format=zip -o paymenthood-j2commerece.zip v<version> -- . ':(exclude).git*' ':(exclude)tests'
+```
+
+Joomla learns of the release from the update server the manifest names, <https://www.paymenthood.com/updates/joomla/plg_j2commerce_payment_paymenthood.xml>. The website builds it from `_data/integrations/j2commerce.yml`: the release raises `software.version` there and puts the zip's SHA-256 in `joomla_update.sha256`, which Joomla checks before it installs the update. `php tests/manifest-check.php` fails when the manifest names another update server.
 
 ## About PaymentHood
 
