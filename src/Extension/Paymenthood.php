@@ -62,8 +62,8 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
 
     /** Single source of truth for Paymenthood service URLs - also referenced by Field classes. */
     public const PANEL_URL           = 'https://console.paymenthood.com';
-    public const PAYMENT_APP_API_URL = 'https://appapi.paymenthood.com';
-    public const PAYMENT_API_URL     = 'https://api.paymenthood.com';
+    public const PAYMENT_APP_API_URL = 'https://console-api.paymenthood.com';
+    public const PAYMENT_API_URL     = 'https://merchant-api.paymenthood.com';
 
     /**
      * com_ajax address of the administrator-only connect actions (connect, connectcallback, disconnect), without the
