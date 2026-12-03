@@ -72,25 +72,33 @@
                        description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_SUPPORTED_GATEWAYS_DESC" />
 
                 <field name="payment_status_success"
-                       type="J2storeorderstatus"
+                       type="Orderstatus"
+                       addfieldprefix="J2Commerce\Component\J2commerce\Administrator\Field"
+                       layout="joomla.form.field.list-fancy-select"
                        label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_SUCCESS_LABEL"
                        description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_SUCCESS_DESC"
                        default="1" />
 
                 <field name="payment_status_pending"
-                       type="J2storeorderstatus"
+                       type="Orderstatus"
+                       addfieldprefix="J2Commerce\Component\J2commerce\Administrator\Field"
+                       layout="joomla.form.field.list-fancy-select"
                        label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_PENDING_LABEL"
                        description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_PENDING_DESC"
                        default="4" />
 
                 <field name="payment_status_failed"
-                       type="J2storeorderstatus"
+                       type="Orderstatus"
+                       addfieldprefix="J2Commerce\Component\J2commerce\Administrator\Field"
+                       layout="joomla.form.field.list-fancy-select"
                        label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_FAILED_LABEL"
                        description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_FAILED_DESC"
                        default="3" />
 
                 <field name="payment_status_cancelled"
-                       type="J2storeorderstatus"
+                       type="Orderstatus"
+                       addfieldprefix="J2Commerce\Component\J2commerce\Administrator\Field"
+                       layout="joomla.form.field.list-fancy-select"
                        label="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_CANCELLED_LABEL"
                        description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_CANCELLED_DESC"
                        default="6" />

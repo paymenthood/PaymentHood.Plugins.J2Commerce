@@ -39,6 +39,16 @@ check('the manifest parses', $manifest !== false);
 $version = (string) ($manifest->version ?? '');
 check("the manifest names a version ($version)", preg_match('/^\d+\.\d+\.\d+$/', $version) === 1);
 
+// The order statuses are J2Commerce's own field, as its payment plugins have them: J2Store's (J2storeorderstatus) is gone
+// from J2Commerce 6, where Joomla drew a text box of bare status ids instead (paymenthood-98's run on J2Commerce 6.6.6).
+$statuses = $manifest->xpath('//field[starts-with(@name, "payment_status_")]') ?: array();
+check('the four order statuses are J2Commerce\'s own status choice, none J2Store\'s', count($statuses) === 4
+    && count(array_filter($statuses, function ($field) {
+        return (string) $field['type'] === 'Orderstatus'
+            && (string) $field['addfieldprefix'] === 'J2Commerce\\Component\\J2commerce\\Administrator\\Field';
+    })) === 4
+    && strpos((string) file_get_contents("$root/payment_paymenthood.xml"), 'J2storeorderstatus') === false);
+
 $servers = $manifest->updateservers->server ?? array();
 check('the manifest names one update server, the website\'s for this plugin', count($servers) === 1
     && (string) $servers[0]['type'] === 'extension' && trim((string) $servers[0]) === UPDATE_SERVER);
