@@ -542,6 +542,7 @@ JS);
         $vars       = new \stdClass();
         $vars->html = $this->buildPaymentMethodSelectionForm(
             $checkoutMethods,
+            $profiles ?? [],
             $this->payActionUrl($order),
             $amount,
             $currency,
@@ -2655,6 +2656,7 @@ JS;
 
     private function buildPaymentMethodSelectionForm(
         array $methods,
+        array $profiles,
         ?string $payUrl,
         float $amount = 0,
         string $currency = '',
@@ -2667,43 +2669,56 @@ JS;
 
         $creditCardSvg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><rect x="1" y="4" width="22" height="16" rx="2" ry="2"/><line x1="1" y1="10" x2="23" y2="10"/><line x1="5" y1="15" x2="9" y2="15"/></svg>';
 
-        $cards = '';
+        // The card form's tile where a gateway takes cards, then a tile per provider of the gateways v2 lists for the
+        // order's currency, as Phoca Cart draws them: its icon from the console's checkout methods (https or an image's
+        // data: address) where they have one, else its name, so a gateway with no icon (the sandbox's Test provider)
+        // still gets its tile and the pay button.
+        $icons    = [];
+        $cardForm = false;
         foreach ($methods as $group) {
             $checkoutMethod = (string) ($group['checkoutMethod'] ?? '');
-            $items          = $group['paymentCheckoutMethodItems'] ?? [];
+            $cardForm       = $cardForm || $checkoutMethod === 'CreditCard';
 
-            if ($checkoutMethod === 'CreditCard') {
-                $cards .= '<div class="ph-method-tile"><span class="ph-icon ph-icon-card">' . $creditCardSvg . '</span></div>';
-            } elseif ($checkoutMethod === 'ProviderHostedPage') {
-                foreach ($items as $item) {
-                    $profile = $item['paymentProfile'] ?? null;
-                    if (!is_array($profile)) {
-                        continue;
-                    }
-                    $iconUri1 = (string) ($profile['paymentProvider']['iconUri1'] ?? '');
-                    $iconUri2 = (string) ($profile['paymentProvider']['iconUri2'] ?? '');
-                    $provider = (string) ($profile['paymentProvider']['provider'] ?? '');
-                    $safeProvider = htmlspecialchars($provider !== '' ? $provider : 'Payment Provider', ENT_QUOTES, 'UTF-8');
+            foreach ($checkoutMethod === 'ProviderHostedPage' ? ($group['paymentCheckoutMethodItems'] ?? []) : [] as $item) {
+                $provider = is_array($item) ? ($item['paymentProfile']['paymentProvider'] ?? null) : null;
+                if (!is_array($provider) || !is_string($provider['provider'] ?? null)) {
+                    continue;
+                }
 
-                    if ($iconUri1 !== '' && !str_starts_with($iconUri1, 'https://') && !str_starts_with($iconUri1, 'data:image/')) {
-                        $iconUri1 = '';
-                    }
-                    if ($iconUri2 !== '' && !str_starts_with($iconUri2, 'https://') && !str_starts_with($iconUri2, 'data:image/')) {
-                        $iconUri2 = '';
-                    }
-                    if ($iconUri1 === '' && $iconUri2 === '') {
-                        continue;
-                    }
-
-                    if ($iconUri1 !== '') {
-                        $iconHtml = '<img src="' . htmlspecialchars($iconUri1, ENT_QUOTES, 'UTF-8') . '" alt="' . $safeProvider . '" class="ph-provider-logo">';
-                    } else {
-                        $iconHtml = '<span class="ph-dark-pill"><img src="' . htmlspecialchars($iconUri2, ENT_QUOTES, 'UTF-8') . '" alt="' . $safeProvider . '" class="ph-provider-logo"></span>';
-                    }
-
-                    $cards .= '<div class="ph-method-tile"><span class="ph-icon">' . $iconHtml . '</span></div>';
+                $iconUri1 = (string) ($provider['iconUri1'] ?? '');
+                $iconUri2 = (string) ($provider['iconUri2'] ?? '');
+                $iconUri1 = str_starts_with($iconUri1, 'https://') || str_starts_with($iconUri1, 'data:image/') ? $iconUri1 : '';
+                $iconUri2 = str_starts_with($iconUri2, 'https://') || str_starts_with($iconUri2, 'data:image/') ? $iconUri2 : '';
+                if ($iconUri1 !== '' || $iconUri2 !== '') {
+                    $icons[strtolower($provider['provider'])] ??= [$iconUri1, $iconUri2];
                 }
             }
+        }
+
+        $cards = $cardForm
+            ? '<div class="ph-method-tile"><span class="ph-icon ph-icon-card">' . $creditCardSvg . '</span></div>'
+            : '';
+        $drawn = [];
+        foreach ($profiles as $profile) {
+            $name = is_array($profile) ? (string) ($profile['providerType'] ?? '') : '';
+            $type = strtolower($name);
+            if ($type === '' || isset($drawn[$type])) {
+                continue;
+            }
+
+            $drawn[$type]          = true;
+            [$iconUri1, $iconUri2] = $icons[$type] ?? ['', ''];
+            $safeProvider          = htmlspecialchars($name, ENT_QUOTES, 'UTF-8');
+
+            if ($iconUri1 !== '') {
+                $iconHtml = '<span class="ph-icon"><img src="' . htmlspecialchars($iconUri1, ENT_QUOTES, 'UTF-8') . '" alt="' . $safeProvider . '" class="ph-provider-logo"></span>';
+            } elseif ($iconUri2 !== '') {
+                $iconHtml = '<span class="ph-icon"><span class="ph-dark-pill"><img src="' . htmlspecialchars($iconUri2, ENT_QUOTES, 'UTF-8') . '" alt="' . $safeProvider . '" class="ph-provider-logo"></span></span>';
+            } else {
+                $iconHtml = '<span class="ph-icon ph-icon-name">' . $safeProvider . '</span>';
+            }
+
+            $cards .= '<div class="ph-method-tile">' . $iconHtml . '</div>';
         }
 
         $continueText = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONTINUE_TO_PAY');
@@ -2729,6 +2744,7 @@ JS;
             . '.ph-method-tile .ph-icon{display:flex;align-items:center;justify-content:center;width:100%;height:100%}'
             . '.ph-icon-card svg{width:40px;height:40px;color:#334155}'
             . '.ph-provider-logo{display:block;max-height:40px;max-width:64px;width:auto;object-fit:contain}'
+            . '.ph-icon-name{font-size:12px;font-weight:600;line-height:1.2;color:#334155;text-align:center;word-break:break-word}'
             . '.ph-dark-pill{display:inline-flex;align-items:center;justify-content:center;width:56px;height:40px;border-radius:8px;background:#1e293b;padding:5px}'
             . '.ph-dark-pill .ph-provider-logo{max-height:30px;max-width:46px}'
             . '.ph-divider{height:1px;background:#f1f5f9;margin:0 0 20px}'
@@ -2777,7 +2793,7 @@ JS;
             ? '<span class="ph-sandbox-badge"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4"/><path d="M10.363 3.591l-8.106 13.534a1.914 1.914 0 0 0 1.636 2.871h16.214a1.914 1.914 0 0 0 1.636-2.87L13.637 3.59a1.914 1.914 0 0 0-3.274 0z"/><path d="M12 17h.01"/></svg>Sandbox</span>'
             : '';
 
-        if (empty($methods) || $cards === '') {
+        if ($cards === '') {
             return $css . $localhostBanner
                 . '<div id="ph-wrap"><div id="ph-card"><div id="ph-card-header"><div class="ph-brand">'
                 . '<img src="' . $logoUrl . '" alt="PaymentHood" class="ph-brand-logo">'

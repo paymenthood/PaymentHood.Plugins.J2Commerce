@@ -1299,6 +1299,13 @@ check('only PayPal for USD: its tile alone, and no card form, as no gateway of U
     !str_contains($tilesOf($state), 'class="ph-icon ph-icon-card"') && str_contains($tilesOf($state), 'alt="PayPal"')
     && !str_contains($tilesOf($state), 'alt="Stripe"') && linkOf($tilesOf($state), 'id="ph_pay_btn"') !== '' && clean($state));
 
+$state = prePaymentCard([], [profile('Test', null)], checkoutMethods('Stripe'));
+check('a gateway the console has no icon for (the sandbox\'s Test provider): a tile with its name, and the pay button',
+    str_contains($tilesOf($state), '<span class="ph-icon ph-icon-name">Test</span>') && !str_contains($tilesOf($state), 'alt="Stripe"')
+    && linkOf($tilesOf($state), 'id="ph_pay_btn"') !== '' && !str_contains($tilesOf($state), 'SERVICE_UNAVAILABLE') && clean($state));
+$state = prePaymentCard([], [profile('Stripe', 'CreditCard'), profile('Stripe', 'CreditCard')], checkoutMethods('Stripe'));
+check('two gateways of one provider: one tile', substr_count($tilesOf($state), 'alt="Stripe"') === 1 && clean($state));
+
 foreach (['none takes USD' => [[], 200], 'the list cannot be read' => [null, 500]] as $what => [$listed, $code]) {
     $state = request([
         'method'    => 'onPrePayment',
