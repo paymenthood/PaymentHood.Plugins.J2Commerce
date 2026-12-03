@@ -13,9 +13,9 @@ namespace J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Field;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Extension\Paymenthood;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Helper\AdminTheme;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Helper\AssetVersion;
+use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ApiClient;
 use Joomla\CMS\Factory;
 use Joomla\CMS\Form\FormField;
-use Joomla\CMS\Http\HttpFactory;
 use Joomla\CMS\Language\Text;
 use Joomla\CMS\Layout\FileLayout;
 use Joomla\CMS\Log\Log;
@@ -114,9 +114,10 @@ class ProvidersField extends FormField
         $apiUrl = rtrim(Paymenthood::PAYMENT_APP_API_URL, '/') . '/api/apps/providers';
 
         try {
-            $response = HttpFactory::getHttp()->get($apiUrl, ['Accept' => 'application/json'], 15);
-        } catch (\RuntimeException $e) {
-            $this->log('providers API unreachable: ' . $e->getMessage(), Log::WARNING);
+            $response = ApiClient::http()->get($apiUrl, ['Accept' => 'application/json'], ApiClient::TIMEOUT);
+        } catch (\Throwable $e) {
+            // Redacted as every text from outside is: a transport's error can quote an address with its query.
+            $this->log('providers API unreachable: ' . get_class($e) . ' - ' . ApiClient::redact($e->getMessage()), Log::WARNING);
             return [];
         }
 
@@ -129,7 +130,8 @@ class ProvidersField extends FormField
             return [];
         }
 
-        $providers = [];
+        $providers  = [];
+        $shownLogos = [];
         foreach ($data as $provider) {
             if (!is_array($provider)) {
                 continue;
@@ -145,6 +147,13 @@ class ProvidersField extends FormField
             if ($iconLight === '' && $iconDark === '') {
                 continue;
             }
+
+            // One logo per brand: a type whose logo another type showed is left out (Tap's two types share one).
+            $logo = $iconLight !== '' ? $iconLight : $iconDark;
+            if (isset($shownLogos[$logo])) {
+                continue;
+            }
+            $shownLogos[$logo] = true;
 
             $providers[$key] = [
                 'provider' => $key,
@@ -202,7 +211,7 @@ class ProvidersField extends FormField
         }
 
         try {
-            $response = HttpFactory::getHttp()->get($iconUri, ['Accept' => 'image/svg+xml,*/*'], 5);
+            $response = ApiClient::http()->get($iconUri, ['Accept' => 'image/svg+xml,*/*'], 5);
         } catch (\RuntimeException $e) {
             return $cache[$iconUri] = $iconUri;
         }

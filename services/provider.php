@@ -3,7 +3,7 @@
  * @package     J2Commerce
  * @subpackage  plg_j2commerce_payment_paymenthood
  *
- * @copyright   (C) 2024-2026 Paymenthood
+ * @copyright   (C) 2024-2026 OmegaHood LLC
  * @license     GNU General Public License version 2 or later; see LICENSE.txt
  */
 

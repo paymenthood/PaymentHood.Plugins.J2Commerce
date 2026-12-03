@@ -1,8 +1,9 @@
 <?php
-// Stand-ins for the parts of Joomla and J2Commerce that the plugin's webhook and the buyer's pages touch, for the
-// plain-PHP checks in tests/webhook-order-check.php: the application (its input, session, site secret and end), the
-// order table, the order history, the stored connection (the plugin's row of #__extensions), the HTTP client, the log
-// and php://input. No Joomla, no J2Commerce, no database and no network.
+// Stand-ins for the parts of Joomla and J2Commerce that the plugin's connect, its payment events and the buyer's pages
+// touch, for the plain-PHP checks in tests/webhook-order-check.php: the application (its input, session, site secret,
+// logged-in administrator, messages and end), Joomla's form token, the order table, the order history, the stored
+// connection (the plugin's row of #__extensions), the HTTP client, the log and php://input. No Joomla, no J2Commerce, no
+// database and no network.
 //
 // They do what the real ones do only as far as the plugin uses them. What Joomla and J2Commerce do around the plugin
 // (com_ajax, checkout.confirmPayment, the session) is not checked by them.
@@ -28,7 +29,59 @@ namespace PaymenthoodChecks {
         public static string $customData = '';
         public static array $allHeaders = [];
 
-        /** @var array<int, array{0: string, 1: string, 2: int, 3: string}> method, a part of the address, code, body */
+        /** The application ('site' or 'administrator'), the request's method, and Joomla's form token check. */
+        public static string $client = 'site';
+        public static string $method = 'GET';
+        public static bool $formTokenValid = false;
+
+        /** The logged-in user (id, and whether every right is granted), or null for a visitor. */
+        public static ?array $user = null;
+
+        /** @var array<string, array<string, mixed>> The order information (billing names, phone) by order_id. */
+        public static array $orderInfo = [];
+
+        /** Whether an order's store() fails, as a database error makes it, and whether a line of its history does. */
+        public static bool $storeFails = false;
+        public static bool $historyFails = false;
+
+        /** Whether a transaction is open, and how many lines the history had when it started (a rollback undoes the rest). */
+        public static bool $inTransaction = false;
+        public static int $historyAtStart = 0;
+
+        /** The history's lines written while no transaction was open. */
+        public static int $historyOutside = 0;
+
+        /** How often each of $httpAnswers has answered, by its index. */
+        public static array $httpUses = [];
+
+        /** What the HTTP client throws where no answer fits: there is no network. */
+        public static string $httpFailure = 'There is no network in the checks.';
+
+        /** configuration.php's live_site ('' for none), and the address a request names (its Host), which a sender chooses. */
+        public static string $liveSite = '';
+        public static string $requestBase = self::BASE;
+
+        /** The plugin's params as #__extensions holds them (where versions before 1.1.0 kept the connection). */
+        public static array $extensionParams = [];
+
+        /** Whether the plugin's row of #__extensions cannot be read, as a database error makes it. */
+        public static bool $extensionFails = false;
+
+        /**
+         * @var array<string, array<string, mixed>> What another writer changes on an order (by its order_id) just before
+         *                                          this request's lock of the order's row is granted.
+         */
+        public static array $onLock = [];
+
+        /** The orders whose row was locked (SELECT ... FOR UPDATE), and the transactions: start, commit, rollback. */
+        public static array $locks = [];
+        public static array $transactions = [];
+
+        /**
+         * @var array<int, array{0: string, 1: string, 2: int, 3: string, 4?: int}> method, a part of the address, code, body,
+         *                                                                           and how many times it answers (always
+         *                                                                           where not given)
+         */
         public static array $httpAnswers = [];
 
         /** @var array<string, array<string, mixed>> The orders by their order_id, as they are at the end. */
@@ -39,9 +92,13 @@ namespace PaymenthoodChecks {
         public static array $history = [];
         public static array $httpCalls = [];
         public static array $dbWrites = [];
+
+        /** How many HTTP calls were made before each write of dbWrites: what was asked before the write. */
+        public static array $dbWritesAt = [];
         public static array $logs = [];
         public static array $errorLogs = [];
         public static array $layouts = [];
+        public static array $messages = [];
         public static array $phpErrors = [];
         public static ?string $ended = null;
         public static ?string $redirect = null;
@@ -54,16 +111,28 @@ namespace PaymenthoodChecks {
         /** Runs one request to the plugin and ends the process; dump() prints what it did. */
         public static function run(array $case): void
         {
-            self::$query       = $case['query'];
-            self::$sessionId   = $case['session'];
-            self::$siteSecret  = $case['siteSecret'];
-            self::$customData  = json_encode(['connection' => $case['connection']]);
-            self::$orders      = $case['orders'];
-            self::$allHeaders  = $case['allHeaders'];
-            self::$httpAnswers = $case['http'];
-            self::$app         = new FakeApplication();
-            self::$session     = new FakeSession();
-            self::$db          = new FakeDatabase();
+            self::$query           = $case['query'];
+            self::$sessionId       = $case['session'];
+            self::$siteSecret      = $case['siteSecret'];
+            self::$customData      = json_encode(['connection' => $case['connection']]);
+            self::$orders          = $case['orders'];
+            self::$orderInfo       = $case['orderInfo'] ?? [];
+            self::$storeFails      = $case['storeFails'] ?? false;
+            self::$historyFails    = $case['historyFails'] ?? false;
+            self::$allHeaders      = $case['allHeaders'];
+            self::$httpAnswers     = $case['http'];
+            self::$client          = $case['client'] ?? 'site';
+            self::$method          = $case['httpMethod'] ?? 'GET';
+            self::$formTokenValid  = $case['formTokenValid'] ?? false;
+            self::$user            = $case['user'] ?? null;
+            self::$liveSite        = $case['liveSite'] ?? '';
+            self::$requestBase     = $case['requestBase'] ?? self::BASE;
+            self::$extensionParams = $case['pluginParams'] ?? [];
+            self::$extensionFails  = $case['connectionFails'] ?? false;
+            self::$onLock          = $case['onLock'] ?? [];
+            self::$app             = new FakeApplication();
+            self::$session         = new FakeSession($case['sessionData'] ?? []);
+            self::$db              = new FakeDatabase();
 
             foreach ($case['server'] as $name => $value) {
                 $_SERVER[$name] = $value;
@@ -92,7 +161,14 @@ namespace PaymenthoodChecks {
                 self::$db
             );
 
-            $event = new \Joomla\Event\Event($case['eventName'], $case['arguments']);
+            // The arguments came as JSON: those J2Commerce hands over as objects (an order) are made objects again.
+            $arguments = $case['arguments'];
+
+            foreach ($case['objectArguments'] ?? [] as $index) {
+                $arguments[$index] = (object) $arguments[$index];
+            }
+
+            $event = new \Joomla\Event\Event($case['eventName'], $arguments);
             $plugin->{$case['method']}($event);
 
             self::$result = $event->getArgument('result');
@@ -122,8 +198,14 @@ namespace PaymenthoodChecks {
                 'orderWrites' => self::$orderWrites,
                 'orders'      => self::$orders,
                 'history'     => self::$history,
+                'historyOutside' => self::$historyOutside,
                 'layouts'     => self::$layouts,
                 'dbWrites'    => self::$dbWrites,
+                'dbWritesAt'  => self::$dbWritesAt,
+                'messages'    => self::$messages,
+                'sessionData' => self::$session?->all() ?? [],
+                'locks'       => self::$locks,
+                'transactions' => self::$transactions,
                 'phpErrors'   => self::$phpErrors,
                 'fatal'       => error_get_last()['message'] ?? null,
             ], JSON_UNESCAPED_SLASHES | JSON_INVALID_UTF8_SUBSTITUTE | JSON_PARTIAL_OUTPUT_ON_ERROR);
@@ -148,18 +230,22 @@ namespace PaymenthoodChecks {
 
         public function getIdentity()
         {
-            return null;
+            return World::$user === null ? null : new FakeUser(World::$user);
         }
 
         public function isClient($identifier): bool
         {
-            return $identifier === 'site';
+            return $identifier === World::$client;
         }
 
-        /** The site's configuration: of it, the plugin reads the secret alone. */
+        /** The site's configuration: of it, the plugin reads the secret and live_site alone. */
         public function get($name, $default = null)
         {
-            return $name === 'secret' ? World::$siteSecret : $default;
+            return match ($name) {
+                'secret'    => World::$siteSecret,
+                'live_site' => World::$liveSite,
+                default     => $default,
+            };
         }
 
         public function setHeader(...$arguments): void
@@ -168,6 +254,7 @@ namespace PaymenthoodChecks {
 
         public function enqueueMessage($message, $type = 'message'): void
         {
+            World::$messages[] = ['message' => (string) $message, 'type' => (string) $type];
         }
 
         public function bootComponent($component): FakeComponent
@@ -224,7 +311,7 @@ namespace PaymenthoodChecks {
 
         public function getMethod(): string
         {
-            return 'GET';
+            return World::$method;
         }
 
         /** A value in parts (name[]=...) comes back in parts, as from Joomla's filter. */
@@ -249,9 +336,32 @@ namespace PaymenthoodChecks {
         }
     }
 
+    /** A logged-in user: an administrator whom every right asked for is granted, or none where 'rights' is false. */
+    final class FakeUser
+    {
+        public int $id;
+
+        public function __construct(private array $user)
+        {
+            $this->id = (int) ($user['id'] ?? 0);
+        }
+
+        public function authorise($action, $assetName = null): bool
+        {
+            return (bool) ($this->user['rights'] ?? true);
+        }
+    }
+
     final class FakeSession
     {
-        private array $data = [];
+        public function __construct(private array $data = [])
+        {
+        }
+
+        public function all(): array
+        {
+            return $this->data;
+        }
 
         public function getId(): string
         {
@@ -315,6 +425,10 @@ namespace PaymenthoodChecks {
             $orderId              = (string) $this->order_id;
             World::$orderWrites[] = ['order_id' => $orderId, 'order_state_id' => (int) $this->order_state_id];
 
+            if (World::$storeFails) {
+                return false;
+            }
+
             foreach (get_object_vars($this) as $field => $value) {
                 World::$orders[$orderId][$field] = $value;
             }
@@ -325,6 +439,12 @@ namespace PaymenthoodChecks {
         public function getError()
         {
             return '';
+        }
+
+        /** J2Commerce's order information: the billing names and phones of World::$orderInfo, as an object. */
+        public function getOrderInformation()
+        {
+            return (object) (World::$orderInfo[(string) ($this->order_id ?? '')] ?? []);
         }
     }
 
@@ -347,6 +467,9 @@ namespace PaymenthoodChecks {
 
     final class FakeQuery
     {
+        /** @var array<int, FakeQuery> The queries written into SQL text (a lock's), by the number their text names. */
+        public static array $written = [];
+
         public string $type = '';
         public array $columns = [];
         public string $table = '';
@@ -389,9 +512,20 @@ namespace PaymenthoodChecks {
 
             return $this;
         }
+
+        /** The query as SQL text, as `$query . ' FOR UPDATE'` makes it: a marker that FakeDatabase reads back. */
+        public function __toString(): string
+        {
+            self::$written[spl_object_id($this)] = $this;
+
+            return '/*fake-query:' . spl_object_id($this) . '*/';
+        }
     }
 
-    /** One row: the plugin's own of #__extensions, whose custom_data holds the connection. Writes are noted. */
+    /**
+     * Two tables: the plugin's own row of #__extensions, whose custom_data holds the connection (writes are noted), and
+     * J2Commerce's orders, of which the order's status is read under its row's lock (noted, as the transactions are).
+     */
     final class FakeDatabase implements \Joomla\Database\DatabaseInterface
     {
         private ?FakeQuery $query = null;
@@ -411,9 +545,20 @@ namespace PaymenthoodChecks {
             return "'" . str_replace("'", "''", (string) $text) . "'";
         }
 
+        /** A query, or SQL text made of one (a lock: SELECT ... FOR UPDATE). */
         public function setQuery($query): self
         {
-            $this->query = $query;
+            if (is_string($query) && preg_match('~/\*fake-query:(\d+)\*/~', $query, $match) === 1) {
+                $this->query = FakeQuery::$written[(int) $match[1]] ?? null;
+
+                if ($this->query !== null && str_contains($query, 'FOR UPDATE')) {
+                    $this->lock($this->orderIdOf($this->query));
+                }
+
+                return $this;
+            }
+
+            $this->query = $query instanceof FakeQuery ? $query : null;
 
             return $this;
         }
@@ -424,7 +569,11 @@ namespace PaymenthoodChecks {
                 return null;
             }
 
-            $row = ['custom_data' => World::$customData, 'params' => '{}', 'extension_id' => 42];
+            if (World::$extensionFails) {
+                throw new \RuntimeException('The database is down in this check.');
+            }
+
+            $row = ['custom_data' => World::$customData, 'params' => json_encode((object) World::$extensionParams), 'extension_id' => 42];
 
             return (object) array_intersect_key($row, array_flip(array_map(static function ($column) {
                 return trim((string) $column, '`');
@@ -433,6 +582,10 @@ namespace PaymenthoodChecks {
 
         public function loadResult()
         {
+            if ($this->query !== null && $this->query->table === '`#__j2commerce_orders`') {
+                return World::$orders[$this->orderIdOf($this->query)]['order_state_id'] ?? null;
+            }
+
             $row = (array) $this->loadObject();
 
             return $row === [] ? null : reset($row);
@@ -441,42 +594,115 @@ namespace PaymenthoodChecks {
         public function execute(): bool
         {
             if ($this->query !== null && $this->query->type === 'update') {
-                World::$dbWrites[] = implode(', ', $this->query->sets);
+                World::$dbWrites[]   = $this->query->sets;
+                World::$dbWritesAt[] = count(World::$httpCalls);
             }
 
             return true;
         }
+
+        public function transactionStart($asSavepoint = false): void
+        {
+            World::$transactions[] = 'start';
+            World::$inTransaction  = true;
+            World::$historyAtStart = count(World::$history);
+        }
+
+        public function transactionCommit($toSavepoint = false): void
+        {
+            World::$transactions[] = 'commit';
+            World::$inTransaction  = false;
+        }
+
+        /** What the transaction wrote to the order's history is undone with it. */
+        public function transactionRollback($toSavepoint = false): void
+        {
+            World::$transactions[] = 'rollback';
+            World::$inTransaction  = false;
+            World::$history        = array_slice(World::$history, 0, World::$historyAtStart);
+        }
+
+        /** The order a query names by its order_id. */
+        private function orderIdOf(FakeQuery $query): string
+        {
+            foreach ($query->wheres as $where) {
+                if (preg_match("/^`order_id` = '(.*)'$/s", (string) $where, $match) === 1) {
+                    return str_replace("''", "'", $match[1]);
+                }
+            }
+
+            return '';
+        }
+
+        /** An order's row locked: what another writer changed on it just before is in it from now on. */
+        private function lock(string $orderId): void
+        {
+            World::$locks[] = $orderId;
+
+            foreach (World::$onLock[$orderId] ?? [] as $field => $value) {
+                World::$orders[$orderId][$field] = $value;
+            }
+        }
     }
 
-    /** Every call is noted; the first of World::$httpAnswers that fits answers it, and none: there is no network. */
+    /**
+     * Every call is noted, with its headers and its timeout; the first of World::$httpAnswers that fits answers it, and
+     * none: there is no network.
+     */
     final class FakeHttp
     {
+        /** @param array $options What HttpFactory::getHttp() was given: the transport's options among them. */
+        public function __construct(private array $options = [])
+        {
+        }
+
         public function get($url, $headers = [], $timeout = null)
         {
-            return $this->call('GET', $url, null, $headers);
+            return $this->call('GET', $url, null, $headers, $timeout);
         }
 
         public function post($url, $data, $headers = [], $timeout = null)
         {
-            return $this->call('POST', $url, $data, $headers);
+            return $this->call('POST', $url, $data, $headers, $timeout);
+        }
+
+        public function put($url, $data, $headers = [], $timeout = null)
+        {
+            return $this->call('PUT', $url, $data, $headers, $timeout);
         }
 
         public function patch($url, $data, $headers = [], $timeout = null)
         {
-            return $this->call('PATCH', $url, $data, $headers);
+            return $this->call('PATCH', $url, $data, $headers, $timeout);
         }
 
-        private function call(string $method, string $url, $body, array $headers)
+        private function call(string $method, string $url, $body, array $headers, $timeout)
         {
-            World::$httpCalls[] = ['method' => $method, 'url' => $url, 'body' => $body];
+            World::$httpCalls[] = [
+                'method'         => $method,
+                'url'            => $url,
+                'body'           => $body,
+                'headers'        => $headers,
+                'timeout'        => $timeout,
+                'connectTimeout' => \defined('CURLOPT_CONNECTTIMEOUT')
+                    ? ($this->options['transport.curl'][\CURLOPT_CONNECTTIMEOUT] ?? null)
+                    : 'no curl',
+            ];
 
-            foreach (World::$httpAnswers as [$answerMethod, $part, $code, $answer]) {
-                if ($answerMethod === $method && str_contains($url, $part)) {
-                    return (object) ['code' => $code, 'body' => $answer, 'headers' => []];
+            foreach (World::$httpAnswers as $index => $fit) {
+                [$answerMethod, $part, $code, $answer] = $fit;
+
+                if ($answerMethod !== $method || !str_contains($url, $part)
+                    || (isset($fit[4]) && (World::$httpUses[$index] ?? 0) >= $fit[4])) {
+                    continue;
                 }
+
+                World::$httpUses[$index] = (World::$httpUses[$index] ?? 0) + 1;
+
+                return (object) ['code' => $code, 'body' => $answer, 'headers' => []];
             }
 
-            throw new \RuntimeException('There is no network in the checks.');
+            throw new \RuntimeException(World::$httpFailure);
         }
     }
 
@@ -549,14 +775,20 @@ namespace Joomla\CMS\Uri {
 
     class Uri
     {
+        /**
+         * The application's own address, made, as Joomla makes it where configuration.php has no live_site, of the host
+         * the request names: the administrator's is its folder of the site.
+         */
         public static function base($pathonly = false)
         {
-            return $pathonly ? '' : World::BASE;
+            $base = World::$client === 'administrator' ? World::$requestBase . 'administrator/' : World::$requestBase;
+
+            return $pathonly ? '' : $base;
         }
 
         public static function root($pathonly = false, $path = null)
         {
-            return $pathonly ? '' : World::BASE;
+            return $pathonly ? '' : World::$requestBase;
         }
     }
 }
@@ -612,10 +844,38 @@ namespace Joomla\CMS\Http {
 
     class HttpFactory
     {
-        public static function getHttp(...$arguments)
+        public static function getHttp($options = [], $adapters = null)
         {
-            return new \PaymenthoodChecks\FakeHttp();
+            return new \PaymenthoodChecks\FakeHttp(is_array($options) ? $options : []);
         }
+    }
+}
+
+namespace Joomla\CMS\Session {
+
+    use PaymenthoodChecks\World;
+
+    /** Joomla's form token: whether the request carries it is what the case says. */
+    class Session
+    {
+        public static function checkToken($method = 'post')
+        {
+            return World::$formTokenValid;
+        }
+
+        public static function getFormToken($forceNew = false)
+        {
+            return 'formtoken';
+        }
+    }
+}
+
+namespace Joomla\CMS\Form {
+
+    /** Joomla's form field, as far as the plugin's fields need it to be declared: their logic is checked, not drawn. */
+    abstract class FormField
+    {
+        protected $form;
     }
 }
 
@@ -703,7 +963,15 @@ namespace J2Commerce\Component\J2commerce\Administrator\Helper {
     {
         public static function add(string $orderId, string $comment = '', int $orderStateId = 0, ...$more): void
         {
+            if (World::$historyFails) {
+                throw new \RuntimeException('The history is not written in this check.');
+            }
+
             World::$history[] = ['order_id' => $orderId, 'comment' => $comment, 'order_state_id' => $orderStateId];
+
+            if (!World::$inTransaction) {
+                World::$historyOutside++;
+            }
         }
     }
 }

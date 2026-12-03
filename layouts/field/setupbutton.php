@@ -13,6 +13,7 @@
 defined('_JEXEC') or die;
 
 $isConnected     = !empty($displayData['isConnected']);
+$needsReconnect  = !empty($displayData['needsReconnect']);
 $isLocalhost     = !empty($displayData['isLocalhost']);
 $connectUrl      = (string) ($displayData['connectUrl'] ?? '');
 $disconnectUrl   = (string) ($displayData['disconnectUrl'] ?? '');
@@ -39,8 +40,15 @@ $disconnectText        = (string) ($text['disconnect'] ?? 'Disconnect');
 $disconnectConfirmText = (string) ($text['disconnectConfirm'] ?? 'Disconnect this shop from PaymentHood?');
 $notConnectedText      = (string) ($text['notConnected'] ?? 'Not connected');
 $setupRequiredText     = (string) ($text['setupRequired'] ?? 'Setup required');
+$reconnectText         = (string) ($text['reconnect'] ?? 'Reconnect to PaymentHood');
+$reconnectNoticeText   = (string) ($text['reconnectNotice'] ?? '');
 $sandboxText           = (string) ($text['sandbox'] ?? 'Sandbox');
 $liveText              = (string) ($text['live'] ?? 'Live');
+$inactiveText          = (string) ($text['inactive'] ?? 'Inactive');
+$unavailableText       = (string) ($text['unavailable'] ?? 'Status unavailable');
+$noGatewayForText      = (string) ($text['noGatewayFor'] ?? 'No gateway takes %s');
+$unsubscribedText      = (string) ($text['unsubscribed'] ?? 'Payment events not set up');
+$connectAgainText      = (string) ($text['connectAgain'] ?? 'Connect again');
 
 $connectUrlEscaped    = htmlspecialchars($connectUrl, ENT_QUOTES, 'UTF-8');
 $disconnectUrlEscaped = htmlspecialchars($disconnectUrl, ENT_QUOTES, 'UTF-8');
@@ -87,28 +95,31 @@ $connectedToHtml = $projectLabel !== ''
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;width:20px;height:20px;color:#b45309;margin-top:1px"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
     <div>
         <p id="ph-localhost-warn-title">Webhook delivery unavailable</p>
-        <p>Your Joomla site is running on a <strong>localhost / private network URL</strong>. Paymenthood webhook notifications cannot reach a local/private network address. Payment status updates will not be received.</p>
+        <p>Your Joomla site is running on a <strong>localhost / private network URL</strong>. PaymentHood webhook notifications cannot reach a local/private network address. Payment status updates will not be received.</p>
         <p style="margin-bottom:0">To receive webhooks, deploy your site to a public URL or use a tunnel such as Cloudflare Tunnel or ngrok.</p>
-        <a href="https://github.com/paymenthood/paymenthood-docs/blob/main/CLOUDFLARE-TUNNEL-INSTRUCTIONS.md" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin-top:6px">
+        <a href="https://www.paymenthood.com/docs/test-your-checkout/#local-store" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin-top:6px">
             Learn how to set up a Cloudflare Tunnel &rarr;
         </a>
     </div>
 </div>
 <?php endif; ?>
 
-<?php /* ── Connect banner — shown when no account has been connected yet ── */ ?>
+<?php /* ── Connect banner — shown when no account has been connected yet, or only by an earlier version (Reconnect) ── */ ?>
 <?php if (!$isConnected) : ?>
 <div class="card mb-3 ph-card-disconnected ph-is-loading" style="max-width:720px; border:1px solid #000; box-shadow:none">
     <div class="card-header ph-card-disconnected-header d-flex align-items-center gap-3 fw-semibold">
         <div class="ph-logo-wrap">
-            <img src="<?= $logoLightEscaped; ?>" alt="Paymenthood" class="ph-logo ph-logo-lt" loading="eager" decoding="async">
-            <img src="<?= $logoDarkEscaped; ?>" alt="Paymenthood" class="ph-logo ph-logo-dk" loading="eager" decoding="async">
+            <img src="<?= $logoLightEscaped; ?>" alt="PaymentHood" class="ph-logo ph-logo-lt" loading="eager" decoding="async">
+            <img src="<?= $logoDarkEscaped; ?>" alt="PaymentHood" class="ph-logo ph-logo-dk" loading="eager" decoding="async">
         </div>
-        <span class="ph-card-disconnected-title"><?= htmlspecialchars($setupRequiredText, ENT_QUOTES, 'UTF-8'); ?></span>
+        <span class="ph-card-disconnected-title"><?= htmlspecialchars($needsReconnect ? $reconnectText : $setupRequiredText, ENT_QUOTES, 'UTF-8'); ?></span>
     </div>
     <div class="card-body ph-card-disconnected-body">
+        <?php if ($needsReconnect && $reconnectNoticeText !== '') : ?>
+        <p class="ph-reconnect-notice"><?= htmlspecialchars($reconnectNoticeText, ENT_QUOTES, 'UTF-8'); ?></p>
+        <?php endif; ?>
         <button type="button" class="btn btn-primary" data-ph-post="<?= $connectUrlEscaped; ?>">
-            &#128279;&nbsp;<?= htmlspecialchars($connectText, ENT_QUOTES, 'UTF-8'); ?>
+            &#128279;&nbsp;<?= htmlspecialchars($needsReconnect ? $reconnectText : $connectText, ENT_QUOTES, 'UTF-8'); ?>
         </button>
     </div>
 </div>
@@ -119,8 +130,8 @@ $connectedToHtml = $projectLabel !== ''
 <div class="card mb-3 ph-card-connected">
     <div class="card-header ph-card-connected-header d-flex align-items-center gap-3 fw-semibold">
         <div class="ph-logo-wrap">
-            <img src="<?= $logoLightEscaped; ?>" alt="Paymenthood" class="ph-logo ph-logo-lt" loading="eager" decoding="async">
-            <img src="<?= $logoDarkEscaped; ?>" alt="Paymenthood" class="ph-logo ph-logo-dk" loading="eager" decoding="async">
+            <img src="<?= $logoLightEscaped; ?>" alt="PaymentHood" class="ph-logo ph-logo-lt" loading="eager" decoding="async">
+            <img src="<?= $logoDarkEscaped; ?>" alt="PaymentHood" class="ph-logo ph-logo-dk" loading="eager" decoding="async">
         </div>
         <span class="ph-card-connected-title"><?= $connectedToHtml; ?></span>
     </div>
@@ -145,34 +156,33 @@ $connectedToHtml = $projectLabel !== ''
     $modeSubtitle     = $isSandbox
         ? 'Test environment for trial transactions'
         : 'Production environment for real payments';
-    $appConnected      = !empty($app['isConnected']);
-    $appSetupCompleted = !empty($app['isSetupCompleted']);
-    $url               = htmlspecialchars((string) ($app['url'] ?? ''), ENT_QUOTES, 'UTF-8');
+    $appState = (string) ($app['state'] ?? 'disconnected');
+    // the store's currency, where no gateway of the app takes it: the card names it
+    $appCurrency = preg_match('/^[A-Z]{3}$/D', (string) ($app['currency'] ?? '')) === 1 ? (string) $app['currency'] : '';
+    $url      = htmlspecialchars((string) ($app['url'] ?? ''), ENT_QUOTES, 'UTF-8');
+    $primary  = 'btn btn-primary btn-sm ph-gateway-card__action';
+    $warning  = 'btn btn-warning btn-sm ph-gateway-card__action';
+    $muted    = 'btn btn-outline-secondary btn-sm ph-gateway-card__action';
 
-    // Determine state class and button style
-    if ($appConnected && $appSetupCompleted) {
-        $stateClass  = 'ready';
-        $statusLabel = htmlspecialchars($modeLabel . ' account is ready', ENT_QUOTES, 'UTF-8');
-        $statusText  = $manageText;
-        $btnClass    = 'btn btn-primary btn-sm ph-gateway-card__action';
-    } elseif ($appConnected) {
-        $stateClass  = 'incomplete';
-        $statusLabel = htmlspecialchars('Setup incomplete', ENT_QUOTES, 'UTF-8');
-        $statusText  = $setupText;
-        $btnClass    = 'btn btn-warning btn-sm ph-gateway-card__action';
-    } else {
-        $stateClass  = 'disconnected';
-        $statusLabel = htmlspecialchars($notConnectedText, ENT_QUOTES, 'UTF-8');
-        $statusText  = $connectText;
-        $btnClass    = 'btn btn-outline-secondary btn-sm ph-gateway-card__action';
-    }
+    // The card's look, status line and button by the app's state (SetupbuttonField::appState). A state PaymentHood could
+    // not tell now says so, and is never shown as a setup to complete.
+    [$stateClass, $statusLabel, $statusText, $btnClass] = match ($appState) {
+        'ready'        => ['ready', $modeLabel . ' account is ready', $manageText, $primary],
+        'incomplete'   => ['incomplete', $appCurrency !== '' ? sprintf($noGatewayForText, $appCurrency) : 'Setup incomplete', $setupText, $warning],
+        'inactive'     => ['incomplete', $inactiveText, $manageText, $warning],
+        'unavailable'  => ['disconnected', $unavailableText, $manageText, $muted],
+        'unsubscribed' => ['incomplete', $unsubscribedText, $connectAgainText, $warning],
+        default        => ['disconnected', $notConnectedText, $connectText, $muted],
+    };
+    $statusLabel = htmlspecialchars($statusLabel, ENT_QUOTES, 'UTF-8');
 
     $modeIcon = $isSandbox
         ? '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2v6.5L4.5 18a2 2 0 0 0 1.7 3h11.6a2 2 0 0 0 1.7-3L14 8.5V2"/><path d="M9 2h6"/><path d="M7 14h10"/></svg>'
         : '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z"/></svg>';
 
-    // A connected app opens in the Paymenthood console. An app that is missing gets the connect action in its place.
-    $opensConsole = $appConnected && $url !== '';
+    // A connected app opens in the PaymentHood console. An app that is missing, or whose payment events PaymentHood did
+    // not take, gets the connect action in its place.
+    $opensConsole = !in_array($appState, ['disconnected', 'unsubscribed'], true) && $url !== '';
     ?>
     <div class="ph-gateway-card ph-gateway-card--<?= $mode; ?> ph-gateway-card--<?= $stateClass; ?> ph-is-loading">
         <div class="ph-gateway-card__accent"></div>
@@ -268,7 +278,7 @@ $connectedToHtml = $projectLabel !== ''
             form.submit();
         });
     });
-    // Back from the Paymenthood console with the browser's Back button, the buttons work again.
+    // Back from the PaymentHood console with the browser's Back button, the buttons work again.
     window.addEventListener('pageshow',function(){
         buttons.forEach(function(button){button.disabled=false;});
     });

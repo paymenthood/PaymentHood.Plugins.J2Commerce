@@ -3,7 +3,7 @@
  * Installation script for plg_j2commerce_payment_paymenthood.
  *
  * On every install / update this script:
- *   1. Creates six Paymenthood-specific order statuses in #__j2commerce_orderstatuses
+ *   1. Creates six PaymentHood-specific order statuses in #__j2commerce_orderstatuses
  *      with orderstatus_core = 1 so J2Commerce marks them as system (locked) statuses
  *      that cannot be deleted through the admin UI.
  *   2. Writes the correct status IDs back into the plugin's params row in #__extensions
@@ -18,7 +18,7 @@ use Joomla\CMS\Installer\InstallerAdapter;
 class plgJ2CommercePaymentPaymenthoodInstallerScript
 {
     /**
-     * Paymenthood order statuses that this plugin owns.
+     * PaymentHood order statuses that this plugin owns.
      * key        → internal identifier used as plugin param name suffix
      * name       → stored in orderstatus_name (varchar 32); Text::_() returns
      *               the raw string when no matching key exists, so human-readable
@@ -52,18 +52,18 @@ class plgJ2CommercePaymentPaymenthoodInstallerScript
         } catch (\Throwable $e) {
             // Non-fatal — log and continue so the install itself is not aborted.
             Factory::getApplication()->enqueueMessage(
-                'Paymenthood: could not create order statuses — ' . $e->getMessage()
+                'PaymentHood: could not create order statuses — ' . $e->getMessage()
                 . '. Please re-save the plugin once J2Commerce is fully installed.',
                 'warning'
             );
         }
 
         Factory::getApplication()->enqueueMessage(
-            'Paymenthood payment plugin installed. '
-            . 'Six locked order statuses (<em>Paymenthood: Captured</em>, <em>Pending</em>, <em>Failed</em>, '
+            'PaymentHood payment plugin installed. '
+            . 'Six locked order statuses (<em>PaymentHood: Captured</em>, <em>Pending</em>, <em>Failed</em>, '
             . '<em>Cancelled</em>, <em>Disputed</em>, <em>Refunded</em>) have been created automatically. '
             . 'Enable the plugin under <strong>Extensions → Plugins</strong> (filter: <code>j2commerce</code>) '
-            . 'and click <strong>Connect to Paymenthood</strong> to link your merchant account.',
+            . 'and click <strong>Connect to PaymentHood</strong> to link your merchant account.',
             'info'
         );
     }
@@ -73,7 +73,7 @@ class plgJ2CommercePaymentPaymenthoodInstallerScript
     // -----------------------------------------------------------------------
 
     /**
-     * Ensure all six Paymenthood order statuses exist in #__j2commerce_orderstatuses.
+     * Ensure all six PaymentHood order statuses exist in #__j2commerce_orderstatuses.
      * If a status already exists (matched by name) its orderstatus_core flag is
      * reinforced to 1.  Returns a map of param-key → status ID.
      *

@@ -1,15 +1,18 @@
 <?php
 /**
- * Where the shop's connection to a PaymentHood project is kept: the project's id and name and, for its live app and
- * its sandbox app, the app id, the API key, PaymentHood's webhook signing secret and the plugin's own webhook token.
+ * Where the shop's connection to a PaymentHood project is kept: the project's id and name, the site's address as the
+ * shop gives it to PaymentHood (site_url) and, for its live app and its sandbox app, the app id, the API key (of the
+ * merchant API v2, ph_live_... or ph_sandbox_...), the app's shop, its signing secret of the payment events, the
+ * plugin's own token, which the events carry, and whether the app's shop is subscribed to them.
  *
  * It is the `custom_data` column of the plugin's row in #__extensions, and NOT the plugin's params. The params belong
  * to the settings form: on every Save Joomla writes them anew from the fields the browser posted, so a value lives
  * there only if the form prints it and the browser posts it back. `custom_data` is no part of that form, so the keys
  * and secrets are never printed in the page or posted, and a Save of the settings leaves them as they are.
  *
- * An earlier version of the plugin did keep the connection in the params, as hidden fields of the form. The first
- * read after an update moves such a connection here (moveLegacyConnection), so an update does not disconnect a shop.
+ * Earlier versions' connections hold tokens of the merchant API v1, which this version never sends: one in
+ * `custom_data`, or one in the params where versions before 1.1.0 kept it. Either tells the administrator to connect
+ * again (hasLegacyTokens, ApiClient::isKey); a connect, and a disconnect, take the params' one out.
  */
 
 declare(strict_types=1);
@@ -26,23 +29,27 @@ final class ConnectionStore
     public const FIELDS = [
         'project_id',
         'project_name',
+        'site_url',
         'sandbox_app_id',
         'sandbox_token',
+        'sandbox_shop_id',
         'sandbox_webhook_signing_secret',
         'sandbox_webhook_secret',
         'live_app_id',
         'live_token',
+        'live_shop_id',
         'live_webhook_signing_secret',
         'live_webhook_secret',
+        // '1' where PaymentHood took the shop's events address for the app at the last connect; the app takes no
+        // payments without it.
+        'sandbox_subscribed',
+        'live_subscribed',
     ];
 
     /** The connection's key in the JSON object that `custom_data` holds. */
     private const DATA_KEY = 'connection';
 
-    /**
-     * The params in which an earlier version of the plugin kept the connection. Each is named like the one of
-     * FIELDS it is moved to.
-     */
+    /** The params in which versions before 1.1.0 kept the connection, its tokens of v1 among them. */
     private const LEGACY_PARAMS = [
         'project_id',
         'sandbox_app_id',
@@ -58,20 +65,13 @@ final class ConnectionStore
     }
 
     /**
-     * The stored connection. Where nothing is stored yet, a connection that an earlier version kept in the params
-     * is moved here first.
+     * The stored connection.
      *
      * @return array<string, string> Every one of FIELDS; all are '' when the shop is not connected.
      */
     public function load(): array
     {
-        $row    = $this->read();
-        $stored = $row['data'][self::DATA_KEY] ?? null;
-
-        if (!is_array($stored)) {
-            $stored = $this->moveLegacyConnection($row['data'], $row['params']);
-        }
-
+        $stored     = $this->read()['data'][self::DATA_KEY] ?? null;
         $connection = [];
 
         foreach (self::FIELDS as $field) {
@@ -81,8 +81,23 @@ final class ConnectionStore
         return $connection;
     }
 
+    /** Whether the params still hold a token that a version before 1.1.0 kept there. */
+    public function hasLegacyTokens(): bool
+    {
+        $params = $this->read()['params'];
+
+        foreach (['sandbox_token', 'live_token'] as $name) {
+            if (is_string($params[$name] ?? null) && $params[$name] !== '') {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
     /**
-     * Store a connection in place of the one before, whole and in one statement.
+     * Store a connection in place of the one before, whole and in one statement, which takes what versions before
+     * 1.1.0 left of a connection in the params out with it.
      *
      * @param array<string, string> $connection Every one of FIELDS.
      */
@@ -94,75 +109,28 @@ final class ConnectionStore
             $stored[$field] = (string) ($connection[$field] ?? '');
         }
 
-        $data                 = $this->read()['data'];
-        $data[self::DATA_KEY] = $stored;
+        $row                         = $this->read();
+        $row['data'][self::DATA_KEY] = $stored;
 
-        $this->write($data);
+        $this->write($row['data'], $this->withoutLegacyParams($row['params']));
     }
 
-    /**
-     * Remove the stored connection, whole and in one statement. What an earlier version left of a connection in the
-     * params goes with it: a shop that was disconnected must not get that one back at the next read.
-     */
+    /** Remove the stored connection, and what versions before 1.1.0 left of one in the params, in one statement. */
     public function clear(): void
     {
-        $row       = $this->read();
-        $params    = $this->withoutLegacyParams($row['params']);
-        $hasStored = array_key_exists(self::DATA_KEY, $row['data']);
-        $hasLegacy = $params !== $row['params'];
-
-        if (!$hasStored && !$hasLegacy) {
-            return;
-        }
+        $row = $this->read();
 
         unset($row['data'][self::DATA_KEY]);
 
-        $this->write($hasStored ? $row['data'] : null, $hasLegacy ? $params : null);
+        $this->write($row['data'], $this->withoutLegacyParams($row['params']));
     }
 
-    /**
-     * Carry over the connection that an earlier version of the plugin kept in the params, when nothing is stored
-     * here yet. Only a whole one is moved: both apps, each with its id and its key. The project's name was never
-     * kept and stays empty, as do PaymentHood's signing secrets. One statement puts the connection into
-     * `custom_data` and takes the old values out of the params, so the connection is never in neither place. Old
-     * values that are not a whole connection are only taken out.
-     *
-     * @return array<string, string>|null The connection that was moved, or null when there was none to move.
-     */
-    private function moveLegacyConnection(array $data, array $params): ?array
+    /** The params without the legacy ones; null where there were none, so the params are left as they are. */
+    private function withoutLegacyParams(array $params): ?array
     {
-        $kept = $this->withoutLegacyParams($params);
+        $kept = array_diff_key($params, array_flip(self::LEGACY_PARAMS));
 
-        // Nothing of an earlier version is there, as at every read but the first after an update: nothing is written.
-        if ($kept === $params) {
-            return null;
-        }
-
-        $legacy = array_fill_keys(self::FIELDS, '');
-
-        foreach (self::LEGACY_PARAMS as $name) {
-            $legacy[$name] = is_string($params[$name] ?? null) ? $params[$name] : '';
-        }
-
-        $whole = $legacy['sandbox_app_id'] !== '' && $legacy['sandbox_token'] !== ''
-            && $legacy['live_app_id'] !== '' && $legacy['live_token'] !== '';
-
-        if (!$whole) {
-            $this->write(null, $kept);
-
-            return null;
-        }
-
-        $data[self::DATA_KEY] = $legacy;
-
-        $this->write($data, $kept);
-
-        return $legacy;
-    }
-
-    private function withoutLegacyParams(array $params): array
-    {
-        return array_diff_key($params, array_flip(self::LEGACY_PARAMS));
+        return $kept === $params ? null : $kept;
     }
 
     /**
@@ -190,18 +158,14 @@ final class ConnectionStore
         ];
     }
 
-    /**
-     * Write `custom_data`, the params, or both in one statement. A column that is not given (null) is left as it is;
-     * one of the two is always given.
-     */
-    private function write(?array $data, ?array $params = null): void
+    /** Write `custom_data`, with the params where they are given, in one statement. */
+    private function write(array $data, ?array $params): void
     {
         $db    = $this->db;
-        $query = $db->getQuery(true)->update($db->quoteName('#__extensions'));
-
-        if ($data !== null) {
-            $query->set($db->quoteName('custom_data') . ' = ' . $db->quote($data === [] ? '' : json_encode($data, JSON_THROW_ON_ERROR)));
-        }
+        $json  = $data === [] ? '' : json_encode($data, JSON_THROW_ON_ERROR);
+        $query = $db->getQuery(true)
+            ->update($db->quoteName('#__extensions'))
+            ->set($db->quoteName('custom_data') . ' = ' . $db->quote($json));
 
         if ($params !== null) {
             $query->set($db->quoteName('params') . ' = ' . $db->quote(json_encode((object) $params, JSON_THROW_ON_ERROR)));

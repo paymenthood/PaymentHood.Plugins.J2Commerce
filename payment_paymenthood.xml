@@ -1,13 +1,13 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <extension type="plugin" group="j2commerce" method="upgrade">
     <name>J2Commerce - PaymentHood</name>
-    <author>Paymenthood</author>
-    <creationDate>2026-12-02</creationDate>
-    <copyright>(C) 2024-2026 Paymenthood</copyright>
-    <license>GNU General Public License version 2 or later; see LICENSE.txt</license>
-    <authorEmail>support@paymenthood.io</authorEmail>
+    <author>PaymentHood</author>
+    <copyright>(C) 2024-2026 OmegaHood LLC</copyright>
+    <authorEmail>support@paymenthood.com</authorEmail>
     <authorUrl>https://www.paymenthood.com</authorUrl>
-    <version>1.1.1</version>
+    <creationDate>2026-12-02</creationDate>
+    <license>GNU General Public License version 2 or later; see LICENSE.txt</license>
+    <version>1.2.0</version>
     <description>PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_XML_DESCRIPTION</description>
 
     <namespace path="src">J2Commerce\Plugin\J2Commerce\PaymentPaymenthood</namespace>

@@ -1,6 +1,6 @@
 <?php
 /**
- * LogviewerField — displays the absolute path to the Paymenthood log file
+ * LogviewerField — displays the absolute path to the PaymentHood log file
  * on the plugin settings page so the admin can locate it quickly.
  */
 

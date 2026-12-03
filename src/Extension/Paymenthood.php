@@ -1,9 +1,9 @@
 <?php
 /**
- * Paymenthood Payment Plugin for J2Commerce 6.x.
+ * PaymentHood Payment Plugin for J2Commerce 6.x.
  *
  * Joomla 4 / 5 / 6 - namespace: J2Commerce\Plugin\J2Commerce\PaymentPaymenthood
- *               class: Paymenthood (\J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Extension\Paymenthood)
+ *               class: PaymentHood (\J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Extension\Paymenthood)
  *
  * Plugin group : j2commerce
  * Element      : payment_paymenthood
@@ -14,12 +14,16 @@
  * onJ2CommerceCalculateFees              - no-op
  * onJ2CommerceGetPaymentOptions          - geozone + subtotal gate
  * onJ2CommerceGetPaymentPlugins          - advertise this plugin in the picker
- * onJ2CommercePrePayment                 - render the Paymenthood payment card
+ * onJ2CommercePrePayment                 - render the PaymentHood payment card
  * onJ2CommercePostPayment                - dispatch on paction (display/process/cancel/callback)
- * onJ2CommerceProcessWebhook             - server-to-server IPN handler
+ * onJ2CommerceProcessWebhook             - PaymentHood's payment events
  * onAjaxPaymenthood                      - connect / disconnect (administrator only), checkout-methods JSON,
- *                                          pay-now redirect, webhook
+ *                                          pay-now redirect, payment events
  * onBeforeRender                         - inject the small provider-icon strip on the checkout page
+ *
+ * Payments are PaymentHood's merchant API v2 (src/Service/ApiClient.php), with the keys a connect of this version
+ * stores. A shop that an earlier version connected holds tokens of v1, which are never sent: it counts as not connected
+ * until an administrator connects it again.
  */
 
 declare(strict_types=1);
@@ -61,10 +65,25 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
 
     protected $_type = 'j2commerce';
 
-    /** Single source of truth for Paymenthood service URLs - also referenced by Field classes. */
+    /**
+     * Single source of truth for PaymentHood service URLs - also referenced by Field classes: the console, the console
+     * API's origin (its paths start with /api) and the merchant API's origin (its v2 paths start with /v2/apps/{appId}).
+     */
     public const PANEL_URL           = 'https://console.paymenthood.com';
     public const PAYMENT_APP_API_URL = 'https://console-api.paymenthood.com';
     public const PAYMENT_API_URL     = 'https://merchant-api.paymenthood.com';
+
+    /** Where PaymentHood posts the payment events, relative to the site's root address. */
+    private const EVENTS_ADDRESS = 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce&format=raw&action=webhook';
+
+    /** The states of a payment (stateOf) that end its checkout: the only ones the buyer's return applies. */
+    private const TERMINAL_STATES = ['paid', 'refunded', 'lost', 'failed', 'canceled', 'expired'];
+
+    /** An event's body is a few hundred bytes: one larger than this is refused before it is read further. */
+    private const MAX_EVENT_BYTES = 65536;
+
+    /** J2Commerce's orders, whose row is locked while an order's status is changed (changeOrder). */
+    private const ORDERS_TABLE = '#__j2commerce_orders';
 
     /**
      * com_ajax address of the administrator-only connect actions (connect, connectcallback, disconnect), without the
@@ -83,6 +102,9 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
 
     /** The stored connection to a project, read once per request (see connection()). */
     private ?array $projectConnection = null;
+
+    /** Whether the stored connection could not be read (a database error): not the same as none being stored. */
+    private bool $connectionUnreadable = false;
 
     public function __construct(
         DispatcherInterface $dispatcher,
@@ -125,7 +147,7 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
 
     public function onCalculateFees(Event $event): void
     {
-        // Paymenthood does not add surcharges; this is intentionally a no-op.
+        // PaymentHood does not add surcharges; this is intentionally a no-op.
         if (($event->getArguments()[0] ?? null) !== $this->_name) {
             return;
         }
@@ -141,11 +163,13 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
             return;
         }
 
-        $found = true;
+        // A shop that is not connected, or holds the token of an earlier version, which is never sent, does not offer
+        // the method: no payment could be started with it.
+        $found = !$this->needsSetup();
 
         $geozoneId = (int) $this->params->get('geozone_id', 0);
 
-        if ($geozoneId > 0) {
+        if ($found && $geozoneId > 0) {
             $order->setAddress();
             $address = $order->getBillingAddress();
             $found   = $this->checkGeozone($geozoneId, $address);
@@ -155,13 +179,116 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
             $found = $this->checkSubtotalLimits((float) $order->order_subtotal);
         }
 
+        // Last, as it asks PaymentHood: a gateway of the app takes the cart's currency.
+        if ($found) {
+            $found = $this->takesCurrency(strtoupper((string) ($order->currency_code ?? $order->order_currency_code ?? '')));
+        }
+
         $event->setArgument('result', $found);
+    }
+
+    /**
+     * Whether a gateway of the active app takes payments in the currency, as GET /v2/apps/{appId}/payment-profiles lists
+     * them; asked once per request and currency. A currency none takes, or a list that can't be read now, offers nothing.
+     */
+    /**
+     * The store's default currency as its ISO 4217 code in capitals, from J2Commerce's own configuration (config_currency,
+     * as J2Store kept it; a J2Store table a migrated site still holds is never read, as it may be stale); '' where it can't
+     * be read, an install that keeps it elsewhere among them.
+     */
+    public static function storeCurrencyOf(DatabaseInterface $db): string
+    {
+        try {
+            $query = $db->getQuery(true)
+                ->select($db->quoteName('config_meta_value'))
+                ->from($db->quoteName('#__j2commerce_configurations'))
+                ->where($db->quoteName('config_meta_key') . ' = ' . $db->quote('config_currency'));
+            $code  = strtoupper(trim((string) $db->setQuery($query)->loadResult()));
+        } catch (\Throwable $e) {
+            return '';
+        }
+
+        return preg_match('/^[A-Z]{3}$/D', $code) === 1 ? $code : '';
+    }
+
+    /** The store's default currency (storeCurrencyOf), as the connect names it; a read that fails sends none. */
+    private function storeCurrency(): string
+    {
+        try {
+            return self::storeCurrencyOf($this->getDatabase());
+        } catch (\Throwable $e) {
+            return '';
+        }
+    }
+
+    private function takesCurrency(string $currency): bool
+    {
+        static $answers = [];
+
+        if (!isset($answers[$currency])) {
+            $profiles           = $currency === '' ? null : $this->api()->listProfiles($currency);
+            $answers[$currency] = $profiles !== null && $profiles !== [];
+
+            if (!$answers[$currency]) {
+                $this->log('Payment options: not offered, ' . ($profiles === null ? 'the gateways could not be read'
+                    : 'no gateway takes the currency') . '. currency=' . self::loggedWord($currency));
+            }
+        }
+
+        return $answers[$currency];
+    }
+
+    /**
+     * The console's checkout methods of only the gateways that take a currency, as v2 lists them for it (profiles): a
+     * hosted page by its provider's type, and the card form where one of them takes cards (the console's card item
+     * names no provider).
+     */
+    private static function methodsTaking(array $methods, array $profiles): array
+    {
+        $types = [];
+        $cards = false;
+
+        foreach ($profiles as $profile) {
+            if (is_array($profile) && is_string($profile['providerType'] ?? null)) {
+                $types[] = $profile['providerType'];
+                $cards   = $cards || ($profile['paymentMethodType'] ?? null) === 'CreditCard';
+            }
+        }
+
+        $kept = [];
+
+        foreach ($methods as $group) {
+            if (!is_array($group)) {
+                continue;
+            }
+
+            if (($group['checkoutMethod'] ?? null) === 'CreditCard') {
+                if ($cards) {
+                    $kept[] = $group;
+                }
+
+                continue;
+            }
+
+            $items = is_array($group['paymentCheckoutMethodItems'] ?? null) ? $group['paymentCheckoutMethodItems'] : [];
+            $items = array_filter($items, static function ($item) use ($types): bool {
+                $provider = is_array($item) ? ($item['paymentProfile']['paymentProvider']['provider'] ?? null) : null;
+
+                return in_array($provider, $types, true);
+            });
+
+            if ($items !== []) {
+                $kept[] = ['paymentCheckoutMethodItems' => array_values($items)] + $group;
+            }
+        }
+
+        return $kept;
     }
 
     public function onGetPaymentPlugins(Event $event): void
     {
         // Logo shown next to the method name in the checkout payment list.
-        // Falls back to the bundled Paymenthood logo when no custom image is set: the one drawn for a white ground, on
+        // Falls back to the bundled PaymentHood logo when no custom image is set: the one drawn for a white ground, on
         // a white plate of its own, as the site template may be dark and J2Commerce renders the image itself.
         $image = (string) $this->params->get('display_image', '');
 
@@ -221,10 +348,10 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
     }
 
     /**
-     * Admin order detail: render a Paymenthood card under the order's payment
-     * section, showing the Paymenthood logo + payment id and a button that opens
-     * the payment directly in the Paymenthood console. Only renders for orders
-     * paid with Paymenthood that already have a payment session.
+     * Admin order detail: render a PaymentHood card under the order's payment
+     * section, showing the PaymentHood logo + payment id and a button that opens
+     * the payment directly in the PaymentHood console. Only renders for orders
+     * paid with PaymentHood that already have a payment session.
      *
      * Styling uses J2Commerce's own admin card/Bootstrap classes (no injected
      * CSS); the only inline style is the logo's intrinsic sizing.
@@ -233,7 +360,7 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
     {
         $order = $event->getArguments()[0] ?? null;
 
-        if (!is_object($order) || ($order->orderpayment_type ?? '') !== $this->_name || $this->needsSetup()) {
+        if (!is_object($order) || ($order->orderpayment_type ?? '') !== $this->_name || !$this->hasConnection()) {
             return;
         }
 
@@ -243,7 +370,7 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
             return;
         }
 
-        // The Paymenthood payment id is loaded in the browser (skeleton -> value)
+        // The PaymentHood payment id is loaded in the browser (skeleton -> value)
         // so the order page never blocks on the API call.
         $infoUrl = Uri::base()
             . 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce&format=raw'
@@ -279,11 +406,11 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
         $html = '<div id="ph-od-card" data-url="' . $safeInfo . '" class="j2c-detail-card-payment j2c-detail-card d-flex justify-content-between align-items-center flex-wrap gap-2 p-3 mb-3">'
             . '<div class="d-flex align-items-center">'
             . '<div class="me-3">'
-            . '<img src="' . $logoLight . '" alt="Paymenthood" class="ph-od-logo ph-od-logo--lt">'
+            . '<img src="' . $logoLight . '" alt="PaymentHood" class="ph-od-logo ph-od-logo--lt">'
             . '<img src="' . $logoDark . '" alt="" aria-hidden="true" class="ph-od-logo ph-od-logo--dk">'
             . '</div>'
             . '<div>'
-            . '<div class="fw-bold fs-6">Paymenthood</div>'
+            . '<div class="fw-bold fs-6">PaymentHood</div>'
             . '<div class="text-muted small">' . $idLabel . ': '
             . '<strong class="text-body" id="ph-od-id"><span class="ph-od-sk" style="width:160px;height:12px"></span></strong></div>'
             . '</div>'
@@ -327,7 +454,7 @@ JS);
     }
 
     /**
-     * Admin-only JSON endpoint: return the Paymenthood payment id + console URL
+     * Admin-only JSON endpoint: return the PaymentHood payment id + console URL
      * for an order, used by the order-detail card to fill in after a skeleton.
      */
     private function handleAjaxOrderPaymentInfo(): void
@@ -337,24 +464,32 @@ JS);
 
         // A visitor who is not logged in has a session and a form token of their own in the administrator
         // application too, so the token alone does not make this endpoint the administrator's.
-        if (!$this->isBackendUser() || !Session::checkToken('get') || $this->needsSetup()) {
+        if (!$this->isBackendUser() || !Session::checkToken('get') || !$this->hasConnection()) {
             echo json_encode(['paymentId' => '']);
             $app->close();
         }
 
-        $orderId   = (string) $app->getInput()->getString('order_id', '');
-        $payment   = $orderId !== '' ? $this->api()->getPaymentByReference($orderId) : null;
-        $paymentId = is_array($payment) ? (string) ($payment['paymentId'] ?? '') : '';
+        // The payment recorded on the order, of the app it was made in; else the active app's payment of the order.
+        $orderId = $app->getInput()->getString('order_id', '');
+        $order   = is_string($orderId) ? $this->loadOrder($orderId) : null;
+        $record  = $order === null ? null : self::recordOf($order);
 
-        if ($paymentId === '') {
+        if ($record === null && $order !== null) {
+            $found  = $this->api()->findPaymentByReference((string) $order->order_id);
+            $record = $found['outcome'] === ApiClient::FOUND
+                ? ['appId' => $this->getActiveCredentials()['app_id'], 'paymentId' => $found['payment']['paymentId']]
+                : null;
+        }
+
+        if ($record === null) {
             echo json_encode(['paymentId' => '']);
             $app->close();
         }
 
-        $creds      = $this->getActiveCredentials();
-        $consoleUrl = rtrim(self::PANEL_URL, '/') . '/' . urlencode($creds['app_id'])
-            . '/payments/detail?appId=' . urlencode($creds['app_id'])
-            . '&paymentId=' . urlencode($paymentId);
+        // The console opens a payment by its v2 id.
+        $paymentId  = $record['paymentId'];
+        $consoleUrl = rtrim(self::PANEL_URL, '/') . '/apps/' . rawurlencode($record['appId'])
+            . '/payments/' . rawurlencode($paymentId);
 
         echo json_encode(['paymentId' => $paymentId, 'consoleUrl' => $consoleUrl]);
         $app->close();
@@ -367,7 +502,7 @@ JS);
     private function prePayment(array $data): string
     {
         if ($this->needsSetup()) {
-            $this->log('Pre-payment requested but plugin is not connected to Paymenthood.', Log::ERROR);
+            $this->log('Pre-payment requested but plugin is not connected to PaymentHood.', Log::ERROR);
 
             return $this->renderServiceUnavailable();
         }
@@ -398,9 +533,13 @@ JS);
             $amount = (float) ($order->order_total ?? 0);
         }
 
-        // Fetch the supported providers server-side and render their tiles directly
-        // in the card, so they always show without depending on client-side JS.
-        $checkoutMethods = $this->api()->fetchCheckoutMethods();
+        // The tiles: the console's checkout methods, which have the icons, of only the gateways that v2 lists for the
+        // order's currency. Rendered here, so they show without the page's script. None, or a list that can't be read
+        // now, leaves the card without a pay button.
+        $profiles        = $this->api()->listProfiles($currency);
+        $checkoutMethods = $profiles === null || $profiles === []
+            ? []
+            : self::methodsTaking($this->api()->fetchCheckoutMethods(), $profiles);
 
         $vars       = new \stdClass();
         $vars->html = $this->buildPaymentMethodSelectionForm(
@@ -452,38 +591,121 @@ JS);
     {
         // Before anything else: the order of the address, for its buyer only.
         $order   = $this->loadBuyerOrder('result page');
-        $orderId = (string) $order->order_id;
         $phError = Factory::getApplication()->getInput()->getString('ph_error', '');
 
-        if ($phError === 'inactive') {
+        // What the pay action could not do has a card of its own, the order left as it is; but only while the order may
+        // still be paid. An address kept since (a reload, a bookmark) shows an order paid or settled since as it is now.
+        if (in_array((int) $order->order_state_id, $this->payableStatuses(), true)) {
+            switch ($phError) {
+                case 'inactive':
+                case 'unavailable':
+                    return $this->renderServiceUnavailable();
+                case 'create_failed':
+                    return $this->renderPaymentError($order, 'PAYMENT_ERROR', true);
+                case 'retry':
+                    return $this->renderPaymentError($order, 'PAYMENT_RETRY', true);
+                case 'currency':
+                    return $this->renderPaymentError($order, 'CURRENCY', false);
+                case 'contact':
+                    return $this->renderPaymentError($order, 'CONTACT', false);
+            }
+        }
+
+        // Best-effort terminal-only status sync (in case the event was missed)
+        $read = $this->readPaymentOf($order, 'ReturnFallback', true);
+
+        // An app that takes no payment now can't tell what became of the payment: the buyer is told the store's payments
+        // are unavailable, unless the shop has confirmed the order.
+        if ($read['outcome'] === ApiClient::INACTIVE && $this->displayStateOf($order, null) !== 'paid') {
             return $this->renderServiceUnavailable();
         }
 
-        if ($phError === 'create_failed') {
-            $vars               = new \stdClass();
-            $vars->service_card = $this->buildPaymentErrorCard($this->payActionUrl($order));
+        return $this->renderResult($order, $read['payment']);
+    }
 
-            return $this->renderLayout('postpayment', $vars);
+    /**
+     * The order's payment as PaymentHood holds it now (paymentOf), applied to the order (applyPayment).
+     *
+     * @return array{outcome: string, payment: array|null} FOUND with the payment to show; NONE; INACTIVE (the app takes
+     *         no payment now); or UNKNOWN where PaymentHood could not tell, or the payment is not the order's own.
+     */
+    private function readPaymentOf(object $order, string $trigger, bool $terminalOnly): array
+    {
+        $orderId = (string) $order->order_id;
+        $found   = $this->paymentOf($order);
+
+        $this->log($trigger . ': the order\'s payment is ' . $found['outcome'] . '. orderId=' . $orderId);
+
+        if ($found['outcome'] !== ApiClient::FOUND) {
+            return ['outcome' => $found['outcome'], 'payment' => null];
         }
 
-        $paymentState  = 'pending';
-        $redirectUrl   = '';
-        $phPaymentId   = 0;
-        $transactionId = '';
+        $applied = $this->applyPayment($orderId, (string) $found['payment']['paymentId'], $found['mode'], $trigger,
+            $terminalOnly);
 
-        $apiData = $this->api()->getPaymentByReference($orderId);
-
-        if (is_array($apiData)) {
-            $paymentState  = strtolower((string) ($apiData['paymentState'] ?? 'pending'));
-            $redirectUrl   = (string) ($apiData['redirectUrl'] ?? '');
-            $phPaymentId   = (int) ($apiData['paymentId'] ?? 0);
-            $transactionId = (string) ($apiData['transactionId'] ?? '');
+        if ($applied['result'] === 'other') {
+            return ['outcome' => ApiClient::UNKNOWN, 'payment' => null];
         }
 
-        $this->log('Result page: API state=' . $paymentState . ' orderId=' . $orderId . ' phPaymentId=' . $phPaymentId);
+        // The read under the order's lock where there was one, which is the newer.
+        return ['outcome' => ApiClient::FOUND, 'payment' => $applied['payment'] ?? $found['payment']];
+    }
 
-        // Best-effort terminal-only status sync (in case the webhook was missed)
-        $this->syncPaymentStatus($order, $paymentState, $phPaymentId, $transactionId, 'ReturnFallback', true);
+    /**
+     * The order's payment as PaymentHood holds it now: the one bound to the order, read by its id from the app it was
+     * made in (whatever the mode now); else the active app's payment of the order's reference.
+     *
+     * @return array{outcome: string, payment: array|null, mode: string} FOUND with the payment and its app's mode; NONE;
+     *         INACTIVE; or UNKNOWN where it can't be known now (its app no longer connected, no answer, another payment).
+     */
+    private function paymentOf(object $order): array
+    {
+        $orderId = (string) $order->order_id;
+        $record  = self::recordOf($order);
+        $unknown = ['outcome' => ApiClient::UNKNOWN, 'payment' => null, 'mode' => ''];
+
+        if (!$this->hasConnection()) {
+            return $unknown;
+        }
+
+        if ($record === null) {
+            $mode = $this->activeMode();
+
+            return ['mode' => $mode] + $this->api($mode)->findPaymentByReference($orderId);
+        }
+
+        $mode = $this->modeOfApp($record['appId']);
+
+        if ($mode === null) {
+            $this->log('The order\'s payment was made in an app that is not connected now. orderId=' . $orderId
+                . ' appId=' . $record['appId'], Log::WARNING);
+
+            return $unknown;
+        }
+
+        $read = $this->api($mode)->getPayment($record['paymentId']);
+
+        if ($read['payment'] !== null && ($read['payment']['referenceId'] ?? null) === $orderId) {
+            return ['outcome' => ApiClient::FOUND, 'payment' => $read['payment'], 'mode' => $mode];
+        }
+
+        return ['outcome' => $read['inactive'] ? ApiClient::INACTIVE : ApiClient::UNKNOWN] + $unknown;
+    }
+
+    /**
+     * The result page: the order as its payment left it, which the card shows (displayStateOf), with Continue Payment
+     * where its payment is still open to pay.
+     */
+    private function renderResult(object $order, ?array $payment): string
+    {
+        $orderId      = (string) $order->order_id;
+        $order        = $this->loadOrder($orderId) ?? $order;
+        $paymentState = $this->displayStateOf($order, $payment);
+
+        // A payment nobody paid yet takes a new checkout session: its button is the pay action, which makes one.
+        $redirectUrl = $payment !== null && ApiClient::isOpen($payment) ? $this->payActionUrl($order) : '';
+
+        $this->log('Result page: payment state=' . $paymentState . ' orderId=' . $orderId);
 
         $vars                 = new \stdClass();
         $vars->order_id       = $orderId;
@@ -515,34 +737,84 @@ JS);
         return $this->postPaymentDisplay();
     }
 
+    /**
+     * The buyer's cancel. Only PaymentHood's word that the order's own payment is unpaid cancels the order: the payment
+     * bound to it, read from the app it was made in, else the active app's payment of its reference, found, and in a
+     * status that is unpaid. No payment found, an answer that tells nothing, a status this version does not know, a payment
+     * that is not the order's own or a write that fails leaves the order as it is, and the buyer sees it as it is.
+     */
     private function postPaymentCancel(): string
     {
         // Before anything else: the order of the address, for its buyer only.
-        $order = $this->loadBuyerOrder('cancel');
-        $state = (int) $order->order_state_id;
-        $vars  = new \stdClass();
+        $order   = $this->loadBuyerOrder('cancel');
+        $orderId = (string) $order->order_id;
+        $state   = (int) $order->order_state_id;
+        $found   = $this->paymentOf($order);
+        $payment = $found['outcome'] === ApiClient::FOUND ? $found['payment'] : null;
+        $status  = $payment['status'] ?? null;
 
         if (!$this->isAwaitingPayment($state)) {
-            $this->log('Cancel: the order is not waiting for payment and is left as it is. orderId=' . $order->order_id
+            $this->log('Cancel: the order is not waiting for payment and is left as it is. orderId=' . $orderId
                 . ' state=' . $state);
-            $vars->message = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_INVALID_REQUEST');
 
-            return $this->renderLayout('message', $vars);
+            return $this->renderResult($order, $payment);
         }
 
-        $cancelStatus          = (int) $this->params->get('payment_status_cancelled', 6);
-        $order->order_state_id = $cancelStatus;
-        $order->store();
-        OrderHistoryHelper::add(
-            orderId: (string) $order->order_id,
-            comment: Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_ORDER_HISTORY_CANCELLED'),
-            orderStateId: $cancelStatus,
-        );
+        if ($payment === null) {
+            $this->log('Cancel: the order is left as it is - ' . match ($found['outcome']) {
+                ApiClient::NONE     => 'PaymentHood has no payment of it',
+                ApiClient::INACTIVE => 'its app takes no payment now',
+                default             => 'PaymentHood could not be asked about the order\'s payment',
+            } . '. orderId=' . $orderId, Log::WARNING);
 
-        $vars->message = Text::_($this->params->get(
-            'oncancelpayment',
-            'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CANCELLED_BY_BUYER'
-        ));
+            return $this->renderResult($order, null);
+        }
+
+        // One captured or authorized is never cancelled here: it is applied instead (one taken in full confirms the
+        // order), and the result page shows it.
+        if (in_array($status, ['captured', 'authorized'], true)) {
+            $applied = $this->applyPayment($orderId, (string) $payment['paymentId'], $found['mode'], 'Cancel', false);
+
+            return $this->renderResult($order, $applied['result'] === 'other' ? null : ($applied['payment'] ?? $payment));
+        }
+
+        if (!in_array($status, ['created', 'pending', 'failed', 'canceled', 'expired'], true)) {
+            $this->log('Cancel: the payment\'s status is none this version knows, so the order is left as it is. orderId='
+                . $orderId, Log::WARNING);
+
+            return $this->renderResult($order, null);
+        }
+
+        $cancelled = (int) $this->params->get('payment_status_cancelled', 6);
+        $appId     = $this->connection()[$found['mode'] . '_app_id'];
+        $paymentId = (string) $payment['paymentId'];
+
+        // Judged again on the order's row under its lock: one that holds another payment, or that a payment confirmed
+        // meanwhile, is left as it is.
+        $result = $this->changeOrder($orderId, function (object $fresh) use ($cancelled, $appId, $paymentId): ?array {
+            if (!$this->mayTake($fresh, $appId, $paymentId, 'Cancel')) {
+                return ['result' => 'other'];
+            }
+
+            if (!$this->isAwaitingPayment((int) $fresh->order_state_id)) {
+                return null;
+            }
+
+            $fresh->order_state_id = $cancelled;
+
+            return [
+                'result'  => 'changed',
+                'store'   => true,
+                'comment' => Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_ORDER_HISTORY_CANCELLED'),
+            ];
+        });
+
+        if ($result !== 'changed') {
+            return $this->renderResult($order, $result === 'other' ? null : $payment);
+        }
+
+        $vars          = new \stdClass();
+        $vars->message = Text::_($this->params->get('oncancelpayment', 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CANCELLED_BY_BUYER'));
 
         return $this->renderLayout('message', $vars);
     }
@@ -569,12 +841,31 @@ JS);
     // Webhook handler
     // -----------------------------------------------------------------------
 
+    /**
+     * A payment event of PaymentHood's (merchant API v2): a CloudEvent that tells that a payment changed. The payment is
+     * then read back from PaymentHood, and the order its reference names is settled from what it says (applyPayment): an
+     * event tells that something changed, the payment tells what.
+     *
+     * Nothing of a request is read before its bearer token is one of the connected apps' own, nothing of its body is acted
+     * on before that app's signature (Standard Webhooks) is checked, and the event must name that same app as its source.
+     * The live app's events act whichever mode the shop is in, so a switch of the mode strands no payment; the sandbox
+     * app's only while the shop is in sandbox mode, so a test payment never settles an order of a live shop.
+     *
+     * The answer is 2xx only for an event taken (PaymentHood sends any other again), 4xx for one that can never be, 5xx
+     * for one that may be later. The log says why, never with a token, a secret, a header's value or the body.
+     */
     private function handleWebhook(): void
     {
         $this->log('Webhook received.');
 
-        $mode          = (int) $this->params->get('sandbox', 1) === 1 ? 'sandbox' : 'live';
-        $webhookSecret = $this->connection()[$mode . '_webhook_secret'];
+        // A connection that can't be read now may be later: PaymentHood sends the event again.
+        $connection = $this->connection();
+
+        if ($this->connectionUnreadable) {
+            http_response_code(500);
+            $this->log('Webhook not taken - the stored connection could not be read.', Log::ERROR);
+            return;
+        }
 
         $authHeader = $_SERVER['HTTP_AUTHORIZATION']
             ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION']
@@ -586,75 +877,128 @@ JS);
         }
 
         $receivedToken = stripos($authHeader, 'Bearer ') === 0 ? substr($authHeader, 7) : '';
+        $mode          = null;
 
-        // Diagnostic: always logged so mismatches are visible (helps debug proxy header-stripping)
-        $this->log(
-            'Webhook secret check: storedLen=' . strlen($webhookSecret)
-            . ' receivedLen=' . strlen($receivedToken)
-            . ' authHeaderPresent=' . ($authHeader !== '' ? 'yes' : 'NO'),
-            Log::WARNING
-        );
+        // Each connected app's token is compared, the one that matches too, so the time taken tells nothing of which.
+        foreach (['sandbox', 'live'] as $candidate) {
+            $token = $connection[$candidate . '_webhook_secret'];
 
-        if ($webhookSecret === '' || !hash_equals($webhookSecret, $receivedToken)) {
+            if ($this->isConnected($candidate) && $token !== '' && hash_equals($token, $receivedToken)) {
+                $mode = $candidate;
+            }
+        }
+
+        if ($mode === null) {
             http_response_code(401);
-            $this->log('Webhook rejected - invalid token.', Log::WARNING);
+            // The length and the header's presence alone: they show a proxy that strips the header.
+            $this->log('Webhook rejected - invalid token. receivedLen=' . strlen($receivedToken)
+                . ' authHeaderPresent=' . ($authHeader !== '' ? 'yes' : 'NO'), Log::WARNING);
             return;
         }
 
-        // The body exactly as it came: the signature is over these bytes, and JSON encoded again would have others.
-        $rawBody = file_get_contents('php://input');
+        // The body exactly as it came, as the signature is over these bytes, and no more of it than an event can be.
+        $rawBody = file_get_contents('php://input', false, null, 0, self::MAX_EVENT_BYTES + 1);
         $rawBody = is_string($rawBody) ? $rawBody : '';
 
-        // Then PaymentHood's signature, made with the signing secret of the same app, before the body is used at all.
-        if (!$this->checkWebhookSignature($this->connection()[$mode . '_webhook_signing_secret'], $rawBody, $mode)) {
+        if (strlen($rawBody) > self::MAX_EVENT_BYTES) {
+            http_response_code(413);
+            $this->log('Webhook rejected - a body larger than ' . self::MAX_EVENT_BYTES . ' bytes.', Log::WARNING);
+            return;
+        }
+
+        $event = json_decode($rawBody, true);
+
+        if (!is_array($event) || !is_string($event['source'] ?? null)) {
+            http_response_code(400);
+            $this->log('Webhook rejected - not an event.', Log::WARNING);
+            return;
+        }
+
+        if ($this->modeOfSource($event['source']) !== $mode) {
+            http_response_code(401);
+            $this->log('Webhook rejected - the event names another app than the ' . $mode . ' app, whose token it carries.',
+                Log::WARNING);
+            return;
+        }
+
+        if (!$this->checkWebhookSignature($connection[$mode . '_webhook_signing_secret'], $rawBody, $mode)) {
             http_response_code(401);
             return;
         }
 
-        if ($rawBody === '') {
+        $type = $event['type'] ?? null;
+
+        if (!is_string($type) || $type === '') {
             http_response_code(400);
-            $this->log('Webhook rejected - empty body.', Log::WARNING);
+            $this->log('Webhook rejected - the event has no type.', Log::WARNING);
             return;
         }
 
-        $data = json_decode($rawBody, true);
-        if (!is_array($data)) {
-            http_response_code(400);
-            $this->log('Webhook rejected - invalid JSON.', Log::WARNING);
+        // A test event shows the subscription works; a type this version does not act on is passed over, as PaymentHood
+        // asks, since more will come; and so is the sandbox app's event while the shop is live.
+        $ignored = match (true) {
+            $type === 'test'                                         => 'a test event',
+            $type !== 'payment.updated'                              => 'an event of a type this version does not act on',
+            $mode === 'sandbox' && $this->activeMode() !== 'sandbox' => 'an event of the sandbox app while the shop is live',
+            default                                                  => '',
+        };
+
+        if ($ignored !== '') {
+            http_response_code(200);
+            $this->log('Webhook: ' . $ignored . ', nothing to do. app=' . $mode);
+            echo json_encode(['received' => true]);
             return;
         }
 
-        $payload       = isset($data['payment']) && is_array($data['payment']) ? $data['payment'] : $data;
-        $orderId       = (string) ($payload['referenceId'] ?? $payload['order_id'] ?? '');
-        $phPaymentId   = (int) ($payload['paymentId'] ?? 0);
-        $transactionId = (string) ($payload['transactionId'] ?? $payload['id'] ?? '');
+        $data      = is_array($event['data'] ?? null) ? $event['data'] : [];
+        $paymentId = is_string($data['paymentId'] ?? null) ? $data['paymentId'] : '';
 
-        if ($orderId === '') {
+        if ($paymentId === '') {
             http_response_code(400);
-            $this->log('Webhook rejected - orderId missing. phPaymentId=' . $phPaymentId, Log::WARNING);
+            $this->log('Webhook rejected - the event names no payment.', Log::WARNING);
             return;
         }
 
-        // Verify by calling the API directly - never trust the webhook body for state.
-        $apiData = $this->api()->getPaymentByReference($orderId, 30);
+        // Never the event for the payment's state: the payment as PaymentHood holds it, read with the same app's key, for
+        // the order its reference names (and read again under that order's lock, by applyPayment). One it does not have
+        // can never be taken; an answer that is not that payment, names no reference, or has a status this version does
+        // not know, may be later.
+        $read    = $this->api($mode)->getPayment($paymentId);
+        $payment = $read['payment'];
+        $orderId = is_string($payment['referenceId'] ?? null) ? $payment['referenceId'] : '';
 
-        if (!is_array($apiData)) {
+        if ($payment === null || $orderId === '') {
+            http_response_code($read['status'] === 404 ? 404 : 502);
+            $this->log('Webhook not taken - the payment could not be read (HTTP ' . $read['status']
+                . ($payment !== null ? ', no reference' : '') . '). paymentId=' . $paymentId,
+                $read['status'] === 404 ? Log::WARNING : Log::ERROR);
+            return;
+        }
+
+        if (self::stateOf($payment) === 'unknown') {
             http_response_code(502);
-            $this->log('Webhook rejected - could not verify payment via API. orderId=' . $orderId, Log::ERROR);
+            $this->log('Webhook not taken - the payment\'s status is none this version knows. paymentId=' . $paymentId,
+                Log::WARNING);
             return;
         }
 
-        $paymentState  = strtolower((string) ($apiData['paymentState'] ?? ''));
-        $transactionId = (string) ($apiData['transactionId'] ?? $transactionId);
+        $result = $this->applyPayment($orderId, $paymentId, $mode, 'Webhook process', false)['result'];
 
-        $order = $this->loadOrder($orderId);
-        if ($order === null) {
+        if ($result === 'missing') {
             http_response_code(404);
-            $this->log('Webhook: order not found. orderId=' . $orderId, Log::WARNING);
+            $this->log('Webhook rejected - the payment\'s reference names no order. paymentId=' . $paymentId
+                . ' orderId=' . self::loggedOrderId($orderId), Log::WARNING);
             return;
         }
 
-        $result = $this->syncPaymentStatus($order, $paymentState, $phPaymentId, $transactionId, 'Webhook process', false);
+        // An order that could not be written, or a payment that could not be read again or told nothing then, may be
+        // later: PaymentHood sends the event again.
+        if ($result === 'failed' || $result === 'unknown') {
+            http_response_code($result === 'failed' ? 500 : 502);
+            $this->log('Webhook not taken - ' . ($result === 'failed' ? 'the order could not be written'
+                : 'the payment told nothing for sure under the order\'s lock') . '. paymentId=' . $paymentId, Log::WARNING);
+            return;
+        }
 
         http_response_code(200);
         echo json_encode([
@@ -665,21 +1009,38 @@ JS);
     }
 
     /**
-     * True when the webhook carries PaymentHood's signature (Standard Webhooks), made with the signing secret of the
-     * app whose token it carried. Where no such secret is stored, as for a shop that an earlier version connected and
-     * an update carried over, the token alone lets it in, and the log says so every time.
+     * The mode of the app an event's source names ("/v2/apps/{appId}"): one of the connected project's two, connected
+     * with a key of the merchant API v2. Null for any other source.
+     */
+    private function modeOfSource(mixed $source): ?string
+    {
+        if (!is_string($source) || preg_match('~^/v2/apps/([^/?#]+)$~D', $source, $match) !== 1) {
+            return null;
+        }
+
+        foreach (['sandbox', 'live'] as $mode) {
+            if ($this->isConnected($mode) && hash_equals($this->connection()[$mode . '_app_id'], $match[1])) {
+                return $mode;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * True when the event carries PaymentHood's signature (Standard Webhooks), made with the signing secret of the app
+     * whose token it carried. A connect of this version always stores the secret: an event is never taken unsigned.
      *
-     * A refusal's log line has the reason alone, and for a webhook outside the time window the clock difference:
-     * never the secret, a header's value or the body.
+     * A refusal's log line has the reason alone, and for an event outside the time window the clock difference: never
+     * the secret, a header's value or the body.
      */
     private function checkWebhookSignature(string $signingSecret, string $rawBody, string $mode): bool
     {
         if ($signingSecret === '') {
-            $this->log('Webhook signature not checked - no signing secret is stored for the ' . $mode . ' app, so only'
-                . ' its bearer token was checked. Connecting again (Connect to another project, the same project)'
-                . ' fetches the secret.', Log::WARNING);
+            $this->log('Webhook rejected - signature unverifiable: no signing secret is stored for the ' . $mode . ' app.'
+                . ' Connecting again (Connect to another project, the same project) fetches it.', Log::WARNING);
 
-            return true;
+            return false;
         }
 
         $headers         = WebhookSignature::readHeaders($_SERVER, function_exists('getallheaders') ? (getallheaders() ?: []) : []);
@@ -700,7 +1061,7 @@ JS);
 
         $this->log('Webhook rejected - signature ' . $result . match ($result) {
             WebhookSignature::OUTSIDE_WINDOW => ': the shop\'s clock minus the signed time is ' . $clockDifference . ' s.',
-            WebhookSignature::MISMATCH       => '. A signing secret rotated at the PaymentHood console makes every webhook'
+            WebhookSignature::MISMATCH       => '. A signing secret rotated at the PaymentHood console makes every event'
                 . ' fail like this until the shop is connected again (Connect to another project, the same project).',
             default                          => '.',
         }, Log::WARNING);
@@ -730,8 +1091,8 @@ JS);
                 break;
 
             case 'webhook':
-                // Server-to-server IPN from Paymenthood. Authenticated inside
-                // handleWebhook() by its bearer token and Paymenthood's signature -
+                // PaymentHood's payment events. Authenticated inside
+                // handleWebhook() by its bearer token and PaymentHood's signature -
                 // NOT by a Joomla CSRF token (an external caller can't carry one).
                 $this->handleWebhook();
                 $app->close();
@@ -774,42 +1135,83 @@ JS);
         // Before anything else: the order of the address, for its buyer only.
         $order   = $this->loadBuyerOrder('pay');
         $orderId = (string) $order->order_id;
+        $state   = (int) $order->order_state_id;
 
-        if ($this->needsSetup()) {
-            $this->log('Pay aborted - plugin not configured. orderId=' . $orderId, Log::WARNING);
-            $this->jsRedirect($this->buyerPageUrl($order, 'cancel'), Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_NOT_CONFIGURED'), 'error');
+        // Not connected, or its connection unreadable now: a card the buyer may come back to. Never the cancel page,
+        // which would cancel the order.
+        if ($this->needsSetup() || $this->siteUrl() === '') {
+            $this->log('Pay aborted - the shop is not connected to PaymentHood. orderId=' . $orderId, Log::WARNING);
+            $this->jsRedirect($this->buyerPageUrl($order, 'display', 'unavailable'));
         }
 
-        $amount     = (float) ($order->order_total ?? 0);
-        $currency   = strtoupper((string) ($order->currency_code ?? $order->order_currency_code ?? 'USD'));
-
-        // Where PaymentHood sends the buyer back: the result page, with the order's proof in its address.
-        $returnUrl  = $this->buyerPageUrl($order);
-
-        $webhookUrl = Uri::base()
-            . 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce&format=raw&action=webhook'
-            . '&order_id=' . urlencode($orderId);
-
-        $redirectUrl = $this->api()->createHostedPayment($order, $amount, $currency, $returnUrl, $webhookUrl);
-
-        if ($redirectUrl === 'APP_INACTIVE') {
-            $this->jsRedirect($this->buyerPageUrl($order, 'display', 'inactive'));
-        }
-
-        if ($redirectUrl === 'ALREADY_PAID') {
+        // An order paid already, or settled otherwise, is not paid again: its result page shows it.
+        if (!in_array($state, $this->payableStatuses(), true)) {
+            $this->log('Pay: the order is not open to pay, so no payment is started. orderId=' . $orderId . ' state=' . $state);
             $this->jsRedirect($this->buyerPageUrl($order, 'display'));
         }
 
-        if ($redirectUrl === null || $redirectUrl === '') {
-            $this->jsRedirect($this->buyerPageUrl($order, 'display', 'create_failed'));
+        $amount   = (float) ($order->order_total ?? 0);
+        $currency = strtoupper((string) ($order->currency_code ?? $order->order_currency_code ?? 'USD'));
+
+        // Where PaymentHood sends the buyer back: the result page, with the order's proof in its address. (The events
+        // go to the site's one address, which the connect gave PaymentHood.)
+        $start = $this->api()->startCheckout($order, $amount, $currency, $this->buyerPageUrl($order));
+
+        // Paid already: the result page shows it. An order is paid with one payment, so one that ended unpaid, or one of
+        // another amount (a total edited since), is the store's to finish. An outcome that is not sure (no answer, a lost
+        // session) is never shown as an end: the buyer may try again.
+        $phError = match ($start['outcome']) {
+            ApiClient::REDIRECT => null,
+            ApiClient::NOT_OPEN => is_array($start['payment'])
+                && in_array(self::stateOf($start['payment']), ['failed', 'canceled', 'expired'], true) ? 'contact' : '',
+            ApiClient::INACTIVE => 'inactive',
+            ApiClient::CURRENCY => 'currency',
+            ApiClient::CONTACT  => 'contact',
+            ApiClient::REFUSED  => 'create_failed',
+            default             => 'retry',
+        };
+
+        // The order's payment, made or found, is bound to the order (takePayment), so events and returns of any other
+        // payment do nothing. An order that holds another payment, or another gateway's transaction, is never sent to pay
+        // this one; nor is any buyer before the binding is written.
+        if ($start['payment'] !== null) {
+            $taken = $this->takePayment($orderId, $start['payment'], $start['outcome'] === ApiClient::REDIRECT);
+
+            if ($taken === 'other') {
+                $phError = 'contact';
+            } elseif ($taken !== 'bound' && $phError === null) {
+                $phError = 'retry';
+            }
         }
 
-        $this->syncPaymentStatus($order, 'pending', 0, '', 'PaymentInitiated', false);
-        $this->jsRedirect($redirectUrl);
+        if ($phError !== null) {
+            $this->jsRedirect($this->buyerPageUrl($order, 'display', $phError));
+        }
+
+        $this->jsRedirect($start['url']);
+    }
+
+    /**
+     * The statuses an order may be paid in: J2Commerce's New, the pending status, and, for a buyer who comes back to pay,
+     * the failed and the cancelled ones (a payment taken then confirms it). Never one paid, shipped or settled otherwise.
+     *
+     * @return int[]
+     */
+    private function payableStatuses(): array
+    {
+        $statuses = [
+            self::J2COMMERCE_STATUS_NEW,
+            (int) $this->params->get('payment_status_pending', 4),
+            (int) $this->params->get('payment_status_failed', 3),
+            (int) $this->params->get('payment_status_cancelled', 6),
+        ];
+
+        // Settings that name the paid status for one of these too never let a paid order be paid again.
+        return array_values(array_diff($statuses, [(int) $this->params->get('payment_status_success', 1)]));
     }
 
     // -----------------------------------------------------------------------
-    // Connecting the shop to a Paymenthood project (administrator only)
+    // Connecting the shop to a PaymentHood project (administrator only)
     //
     // com_ajax has no access control of its own: it runs in the site and in the
     // administrator application, and for a visitor who is not logged in too. So
@@ -820,9 +1222,9 @@ JS);
      * Start of a connect: the administrator pressed Connect, or "Connect to another project", on the settings page.
      *
      * A POST with Joomla's form token. It makes the state and the code verifier, keeps them in the administrator's
-     * session as the pending connect, and sends the browser to the Paymenthood console with the verifier's challenge.
+     * session as the pending connect, and sends the browser to the PaymentHood console with the verifier's challenge.
      * The form token goes to this request alone, and the verifier leaves the server only in the callback's own call
-     * to Paymenthood.
+     * to PaymentHood.
      */
     private function handleAjaxConnect(): void
     {
@@ -837,7 +1239,7 @@ JS);
             $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_TOKEN_ERROR'), 'error');
         }
 
-        // Where Paymenthood sends the browser back: the callback in the shop's own administrator. It is built from
+        // Where PaymentHood sends the browser back: the callback in the shop's own administrator. It is built from
         // Joomla's base address, which is the configured live_site where the site has one and else the host that
         // this administrator's own request came to. Joomla keeps no other address of the site.
         $returnUrl = Uri::base() . self::CONNECT_ACTION_URL . 'connectcallback';
@@ -852,27 +1254,35 @@ JS);
         $codeVerifier  = rtrim(strtr(base64_encode(random_bytes(32)), '+/', '-_'), '=');
         $codeChallenge = rtrim(strtr(base64_encode(hash('sha256', $codeVerifier, true)), '+/', '-_'), '=');
 
-        // One pending connect at a time: a new start takes the place of an older one.
+        // One pending connect at a time: a new start takes the place of an older one. It keeps the site's public address
+        // as it is now, which the connect gives PaymentHood and the shop's buyer pages use from then on: an https
+        // live_site where configuration.php has one, else the site's root as this administrator's own request reached it.
         $app->getSession()->set(self::PENDING_CONNECT_KEY, [
             'state'         => $state,
             'code_verifier' => $codeVerifier,
             'user_id'       => $userId,
             'created'       => time(),
+            'site_url'      => $this->configuredSiteUrl() !== '' ? $this->configuredSiteUrl() : Uri::root(),
         ]);
 
         $this->log('Connect: started. userId=' . $userId);
 
+        // apiVersion=2: the console makes the code for keys of the merchant API v2, which alone this version calls. The
+        // store's currency: where no gateway of the project's sandbox app takes it, the connect adds the Test provider in
+        // it, so a test order works at once in any currency, as in USD.
+        $currency = $this->storeCurrency();
         $app->redirect(
             self::PANEL_URL . '/connect?returnUrl=' . urlencode($returnUrl . '&paymenthood_state=' . $state)
-            . '&codeChallenge=' . $codeChallenge
+            . '&codeChallenge=' . $codeChallenge . '&apiVersion=2'
+            . ($currency !== '' ? '&currency=' . $currency : '')
         );
     }
 
     /**
-     * End of a connect: Paymenthood sent the browser back with the project the merchant chose and a code for it.
+     * End of a connect: PaymentHood sent the browser back with the project the merchant chose and a code for it.
      *
      * The checks are made in this order, and each one that fails ends the request with nothing stored. The connection
-     * is stored whole, in one statement, and only after Paymenthood has answered with both apps of the project.
+     * is stored whole, in one statement, and only after PaymentHood has answered with both apps of the project.
      */
     private function handleAjaxConnectCallback(): void
     {
@@ -885,11 +1295,13 @@ JS);
         $session = $app->getSession();
         $pending = $session->get(self::PENDING_CONNECT_KEY);
 
-        // 2. A pending connect in this session, started by this user, not older than 15 minutes.
+        // 2. A pending connect in this session, started by this user, not older than 15 minutes, with the site's address
+        //    of its start.
         if (
             !is_array($pending)
             || (int) ($pending['user_id'] ?? 0) !== (int) $app->getIdentity()->id
             || time() - (int) ($pending['created'] ?? 0) > self::PENDING_CONNECT_LIFETIME
+            || !is_string($pending['site_url'] ?? null) || $pending['site_url'] === ''
         ) {
             $session->remove(self::PENDING_CONNECT_KEY);
             $this->log('Connect: callback refused - no pending connect of this administrator, or it has expired.', Log::WARNING);
@@ -906,12 +1318,13 @@ JS);
         }
 
         // This is the one callback the pending connect allows. It is used up now, before anything else of the address
-        // is looked at and before Paymenthood is called, so the same address cannot be used a second time.
+        // is looked at and before PaymentHood is called, so the same address cannot be used a second time.
         $codeVerifier = (string) ($pending['code_verifier'] ?? '');
+        $siteUrl      = $pending['site_url'];
         $session->remove(self::PENDING_CONNECT_KEY);
 
         if ($this->getConnectParameter('error') !== '') {
-            $this->log('Connect: cancelled at the Paymenthood console.');
+            $this->log('Connect: cancelled at the PaymentHood console.');
             $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_CANCELLED'), 'warning');
         }
 
@@ -932,7 +1345,7 @@ JS);
 
         $api        = $this->api();
         $result     = $api->connectProject($projectId, $authorizationCode, $codeVerifier);
-        $connection = $result['status'] === 200 ? $this->buildConnection($projectId, $result['answer']) : null;
+        $connection = $result['status'] === 200 ? $this->buildConnection($projectId, $result['answer'], $siteUrl) : null;
 
         if ($connection === null) {
             $this->log('Connect: failed. projectId=' . $projectId . ' http=' . $result['status'], Log::ERROR);
@@ -962,20 +1375,40 @@ JS);
         $this->log('Connect: connected. projectId=' . $connection['project_id']
             . ' liveAppId=' . $connection['live_app_id'] . ' sandboxAppId=' . $connection['sandbox_app_id']);
 
-        // As before: each app is told the token to send with its webhooks.
-        $sandboxRegistered = $api->registerWebhookAuth(
-            $connection['sandbox_app_id'],
-            $connection['sandbox_token'],
-            $connection['sandbox_webhook_secret']
-        );
-        $liveRegistered = $api->registerWebhookAuth(
-            $connection['live_app_id'],
-            $connection['live_token'],
-            $connection['live_webhook_secret']
-        );
+        // Each app's shop is told where to post its payment events, the site's one address, and the token they carry.
+        // One that is not told takes no events, and its app takes no payments (needsSetup) until the shop connects again:
+        // the connect is not finished, and the administrator is told so. Which were told is stored with the connection,
+        // which was stored first, so no event is ever sent with a token the shop does not hold.
+        $failed = [];
 
-        if (!$sandboxRegistered || !$liveRegistered) {
-            $app->enqueueMessage(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_WEBHOOK_WARNING'), 'warning');
+        foreach (['sandbox', 'live'] as $mode) {
+            $status = $api->subscribeEvents(
+                $connection[$mode . '_app_id'],
+                $connection[$mode . '_shop_id'],
+                $connection[$mode . '_token'],
+                $connection['site_url'] . self::EVENTS_ADDRESS,
+                $connection[$mode . '_webhook_secret']
+            );
+
+            $connection[$mode . '_subscribed'] = $status >= 200 && $status < 300 ? '1' : '';
+
+            if ($connection[$mode . '_subscribed'] === '') {
+                $failed[] = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_MODE_' . strtoupper($mode));
+                $this->log('Connect: the ' . $mode . ' app\'s payment events could not be subscribed (HTTP ' . $status
+                    . '); the shop must connect again. appId=' . $connection[$mode . '_app_id'], Log::ERROR);
+            }
+        }
+
+        try {
+            $this->connectionStore()->save($connection);
+        } catch (\Throwable $e) {
+            $this->log('Connect: the subscriptions could not be stored (' . get_class($e) . ').', Log::ERROR);
+            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_UNFINISHED'), 'error');
+        }
+
+        if ($failed !== []) {
+            $this->endConnectRequest(Text::sprintf('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_EVENTS_FAILED',
+                implode(', ', $failed)), 'error');
         }
 
         $this->endConnectRequest(
@@ -988,8 +1421,9 @@ JS);
     }
 
     /**
-     * Disconnect: a POST with Joomla's form token. It removes the stored connection, whole, and the shop then takes no
-     * Paymenthood payments until it is connected again.
+     * Disconnect: a POST with Joomla's form token. It ends both apps' event subscriptions first, as far as PaymentHood can
+     * be told (a disconnect never fails for it), then removes the stored connection, whole: the shop then takes no
+     * PaymentHood payments until it is connected again.
      */
     private function handleAjaxDisconnect(): void
     {
@@ -1004,7 +1438,17 @@ JS);
             $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_TOKEN_ERROR'), 'error');
         }
 
-        $projectId = $this->connection()['project_id'];
+        $connection = $this->connection();
+        $projectId  = $connection['project_id'];
+        $api        = $this->api();
+
+        // Each app's shop is told to send its events no more, with the app's own key, while the shop still holds it.
+        foreach (['sandbox', 'live'] as $mode) {
+            if ($this->isConnected($mode) && $connection[$mode . '_shop_id'] !== '') {
+                $api->subscribeEvents($connection[$mode . '_app_id'], $connection[$mode . '_shop_id'],
+                    $connection[$mode . '_token'], null, null);
+            }
+        }
 
         try {
             $this->connectionStore()->clear();
@@ -1021,12 +1465,14 @@ JS);
     }
 
     /**
-     * The connection to store, made of Paymenthood's answer to a connect. Null unless the answer is whole: the project
-     * that was asked for, with exactly one live app and one sandbox app, each with its id and its key.
+     * The connection to store, made of PaymentHood's answer to a connect and the site's public address its start kept.
+     * Null unless the answer is whole: the project that was asked for, with exactly one live app and one sandbox app, each
+     * with its id, its shop, its key of the merchant API v2 and its shop's signing secret. No app is subscribed to its
+     * events yet.
      *
      * @return array<string, string>|null Every one of ConnectionStore::FIELDS.
      */
-    private function buildConnection(string $projectId, mixed $answer): ?array
+    private function buildConnection(string $projectId, mixed $answer, string $siteUrl): ?array
     {
         if (
             !is_array($answer)
@@ -1039,8 +1485,12 @@ JS);
         }
 
         $connection = [
-            'project_id'   => $answer['projectId'],
-            'project_name' => is_string($answer['projectName'] ?? null) ? $answer['projectName'] : '',
+            'project_id'         => $answer['projectId'],
+            'project_name'       => is_string($answer['projectName'] ?? null) ? $answer['projectName'] : '',
+            // The site's public address, which the shop gives out for itself from now on, never a later request's host.
+            'site_url'           => $siteUrl,
+            'sandbox_subscribed' => '',
+            'live_subscribed'    => '',
         ];
 
         foreach ($answer['apps'] as $app) {
@@ -1050,24 +1500,31 @@ JS);
 
             $mode   = $app['isSandbox'] ? 'sandbox' : 'live';
             $appId  = $app['appId'] ?? null;
-            $token  = $app['authorizationCode'] ?? null;
+            $shopId = $app['shopId'] ?? null;
+            $key    = $app['apiKey'] ?? null;
             $secret = $app['webhookSigningSecret'] ?? null;
 
-            // A second app of the same kind, or an app without its id or its key, makes the whole answer worthless.
+            // A second app of the same kind, the other app's id, or an app without its id, its shop, a key of the merchant
+            // API v2 of its own mode or its signing secret, makes the whole answer worthless: a token of v1, or a live
+            // key in the sandbox app's place, is never stored.
             if (
                 isset($connection[$mode . '_app_id'])
                 || !is_string($appId) || $appId === ''
-                || !is_string($token) || $token === ''
+                || ($connection[($mode === 'sandbox' ? 'live' : 'sandbox') . '_app_id'] ?? null) === $appId
+                || !is_string($shopId) || $shopId === ''
+                || !is_string($key) || !ApiClient::isKey($key, $mode)
+                || !is_string($secret) || $secret === ''
             ) {
                 return null;
             }
 
             $connection[$mode . '_app_id']                 = $appId;
-            $connection[$mode . '_token']                  = $token;
-            $connection[$mode . '_webhook_signing_secret'] = is_string($secret) ? $secret : '';
+            $connection[$mode . '_token']                  = $key;
+            $connection[$mode . '_shop_id']                = $shopId;
+            $connection[$mode . '_webhook_signing_secret'] = $secret;
 
-            // The plugin's own token, which the app sends with its webhooks. A new one is made at every connect, so
-            // a project's apps are never given the token that was made for another project's.
+            // The plugin's own token, which the app's events carry. A new one is made at every connect, so a
+            // project's apps are never given the token that was made for another project's.
             $connection[$mode . '_webhook_secret'] = bin2hex(random_bytes(32));
         }
 
@@ -1140,7 +1597,7 @@ JS);
             : 'index.php?option=com_plugins&view=plugins&filter[folder]=j2commerce');
     }
 
-    /** Paymenthood sends a browser back only to an https address, or to http on localhost or 127.0.0.1. */
+    /** PaymentHood sends a browser back only to an https address, or to http on localhost or 127.0.0.1. */
     private function isAcceptedReturnUrl(string $url): bool
     {
         $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
@@ -1265,7 +1722,7 @@ JS);
 
 // "Continue to pay" button: show a spinner the moment it is clicked. The link
 // navigates to the pay endpoint, which creates the hosted-payment session
-// (a Paymenthood API call - a few seconds) before redirecting to Paymenthood;
+// (a PaymentHood API call - a few seconds) before redirecting to PaymentHood;
 // the prepayment card stays on screen during that wait, so the spinner gives
 // the buyer feedback. Delegated on document because the card is injected via AJAX.
 document.addEventListener('click', function (e) {
@@ -1277,7 +1734,7 @@ document.addEventListener('click', function (e) {
     // Do not preventDefault - let the link navigate to the pay endpoint.
 });
 
-// Full-page loader while the Paymenthood payment card loads into the confirm
+// Full-page loader while the PaymentHood payment card loads into the confirm
 // step. J2Commerce sets aria-busy="true" on the confirm step's content while it
 // fetches/renders (which includes our server-rendered card), then "false" when
 // done. We show a brief-delayed overlay so fast steps never flicker, and hide it
@@ -1357,21 +1814,38 @@ JS;
     // Helpers - credentials, order loading, hashing, status sync
     // -----------------------------------------------------------------------
 
-    /** Return the active app_id + token based on sandbox/live mode. */
+    /** The mode of the app that takes the shop's payments: the sandbox switch of the settings. */
+    private function activeMode(): string
+    {
+        return (int) $this->params->get('sandbox', 1) === 1 ? 'sandbox' : 'live';
+    }
+
+    /** Return the active app_id + token (its key) based on sandbox/live mode. */
     private function getActiveCredentials(): array
     {
-        $isSandbox  = (int) $this->params->get('sandbox', 1) === 1;
+        $mode       = $this->activeMode();
         $connection = $this->connection();
 
         return [
-            'app_id' => $connection[$isSandbox ? 'sandbox_app_id' : 'live_app_id'],
-            'token'  => $connection[$isSandbox ? 'sandbox_token'  : 'live_token'],
+            'app_id' => $connection[$mode . '_app_id'],
+            'token'  => $connection[$mode . '_token'],
         ];
     }
 
     /**
-     * The stored connection to a Paymenthood project, read once per request. Every value is '' when the shop is not
-     * connected, and when the connection cannot be read: the plugin then takes no payments.
+     * True when the app of the mode is connected with a key of the merchant API v2 of that mode (ph_sandbox_..., ph_live_
+     * ...). One an earlier version connected holds a token of v1, which is never sent: it counts as not connected.
+     */
+    private function isConnected(string $mode): bool
+    {
+        $connection = $this->connection();
+
+        return $connection[$mode . '_app_id'] !== '' && ApiClient::isKey($connection[$mode . '_token'], $mode);
+    }
+
+    /**
+     * The stored connection to a PaymentHood project, read once per request. Every value is '' when the shop is not
+     * connected, and when the connection cannot be read (connectionUnreadable): the plugin then takes no payments.
      *
      * @return array<string, string> Every one of ConnectionStore::FIELDS.
      */
@@ -1382,11 +1856,35 @@ JS;
                 $this->projectConnection = $this->connectionStore()->load();
             } catch (\Throwable $e) {
                 $this->log('The stored connection could not be read (' . get_class($e) . ').', Log::ERROR);
-                $this->projectConnection = array_fill_keys(ConnectionStore::FIELDS, '');
+                $this->projectConnection    = array_fill_keys(ConnectionStore::FIELDS, '');
+                $this->connectionUnreadable = true;
             }
         }
 
         return $this->projectConnection;
+    }
+
+    /**
+     * The site's public address, the start of every address the shop gives out for its buyers' pages: the one the connect
+     * gave PaymentHood for its events (see handleAjaxConnect). Never the host of the request at hand, which its sender
+     * chooses; and a live_site changed since is taken at the next connect, which subscribes the events there too, so
+     * the two never part.
+     */
+    private function siteUrl(): string
+    {
+        return $this->connection()['site_url'];
+    }
+
+    /** configuration.php's live_site, ending in a slash, where it is an https address; '' for none or any other. */
+    private function configuredSiteUrl(): string
+    {
+        $liveSite = Factory::getApplication()->get('live_site', '');
+        $liveSite = is_string($liveSite) ? trim($liveSite) : '';
+
+        return strtolower((string) parse_url($liveSite, PHP_URL_SCHEME)) === 'https'
+            && (string) parse_url($liveSite, PHP_URL_HOST) !== ''
+            ? rtrim($liveSite, '/') . '/'
+            : '';
     }
 
     private function connectionStore(): ConnectionStore
@@ -1394,23 +1892,44 @@ JS;
         return new ConnectionStore($this->getDatabase());
     }
 
-    private function needsSetup(): bool
+    /** Whether both apps of the project are connected with their keys of the merchant API v2: what a payment's read needs. */
+    private function hasConnection(): bool
     {
-        $creds = $this->getActiveCredentials();
-
-        return $creds['app_id'] === '' || $creds['token'] === '';
+        return $this->isConnected('sandbox') && $this->isConnected('live');
     }
 
-    /** Build an API client for the active environment's credentials. */
-    private function api(): ApiClient
+    /**
+     * Whether the shop takes no new payments: it has no whole connection, or the active app's shop is not subscribed to
+     * its payment events (a connect whose subscription failed, until the next), whose payments would never be confirmed.
+     */
+    private function needsSetup(): bool
     {
-        $creds = $this->getActiveCredentials();
+        return !$this->hasConnection() || $this->connection()[$this->activeMode() . '_subscribed'] !== '1';
+    }
+
+    /** The mode of a connected app by its id: the app a payment bound to an order was made in. Null for any other. */
+    private function modeOfApp(string $appId): ?string
+    {
+        foreach (['sandbox', 'live'] as $mode) {
+            if ($appId !== '' && $this->isConnected($mode) && $this->connection()[$mode . '_app_id'] === $appId) {
+                return $mode;
+            }
+        }
+
+        return null;
+    }
+
+    /** Build an API client for an app: the active mode's, or the one named (an event's). */
+    private function api(?string $mode = null): ApiClient
+    {
+        $mode       ??= $this->activeMode();
+        $connection = $this->connection();
 
         return new ApiClient(
             self::PAYMENT_APP_API_URL,
             self::PAYMENT_API_URL,
-            $creds['app_id'],
-            $creds['token'],
+            $connection[$mode . '_app_id'],
+            $connection[$mode . '_token'],
             fn (string $message, int $priority = Log::INFO) => $this->log($message, $priority)
         );
     }
@@ -1513,11 +2032,11 @@ JS;
     /**
      * The address of a buyer's page, J2Commerce's checkout.confirmPayment for this payment method: the result page
      * (paction '' or display, ph_error when the payment could not be started) or the cancel. It names the order and
-     * carries its proof.
+     * carries its proof, on the site's public address (siteUrl), never the host the request named.
      */
     private function buyerPageUrl(object $order, string $paction = '', string $phError = ''): string
     {
-        return Uri::base()
+        return $this->siteUrl()
             . 'index.php?option=com_j2commerce&task=checkout.confirmPayment'
             . '&orderpayment_type=' . $this->_name
             . ($paction !== '' ? '&paction=' . $paction : '')
@@ -1526,10 +2045,13 @@ JS;
             . '&' . OrderProof::PARAM . '=' . $this->orderProof($order);
     }
 
-    /** The address of the pay action for an order (the pre-payment card's button and the retry), with its proof. */
+    /**
+     * The address of the pay action for an order (the pre-payment card's button and the retry), with its proof, on the
+     * site's public address too.
+     */
     private function payActionUrl(object $order): string
     {
-        return Uri::base()
+        return $this->siteUrl()
             . 'index.php?option=com_ajax&plugin=paymenthood&group=j2commerce&format=raw'
             . '&action=pay&order_id=' . urlencode((string) $order->order_id)
             . '&' . OrderProof::PARAM . '=' . $this->orderProof($order);
@@ -1622,61 +2144,425 @@ JS;
     }
 
     /**
-     * Apply a Paymenthood payment state to a J2Commerce order.
-     * Idempotent - skips if already at the target status.
+     * A payment of the merchant API v2 in the words its order is changed by (applyPayment), the spec's mapping put onto
+     * J2Commerce's statuses: 'paid' captured and ready to fulfil; 'refunded' refunded in whole; 'lost' its dispute lost;
+     * 'noted' a part refunded or a dispute open, which the order's history notes; 'held' captured but held back otherwise
+     * (a review, a refund on its way, an outcome not known yet), which changes nothing; 'failed', 'canceled' or 'expired',
+     * ended unpaid; 'pending', not paid yet; and 'unknown' for a status this version does not know, which does nothing.
      *
-     * @return string 'changed'|'skipped'|'not_found'
+     * A refund is told whole only against the captured amount, in its currency: never against the payment's amount.
      */
-    private function syncPaymentStatus(
-        object $order,
-        string $paymentState,
-        int $phPaymentId,
-        string $transactionId,
-        string $trigger,
-        bool $terminalOnly
-    ): string {
-        if ($terminalOnly && !in_array($paymentState, ['captured', 'failed', 'disputed', 'refunded'], true)) {
-            $this->log($trigger . ' skipped - non-terminal state. paymentState=' . $paymentState);
-            return 'skipped';
+    private static function stateOf(array $payment): string
+    {
+        $status = $payment['status'] ?? null;
+
+        if ($status === 'captured') {
+            $captured = is_array($payment['capturedAmount'] ?? null) ? $payment['capturedAmount'] : null;
+            $refund   = is_array($payment['refundedAmount'] ?? null) ? $payment['refundedAmount'] : null;
+            $refunded = ApiClient::cents($refund) ?? 0;
+            $whole    = $captured !== null && ApiClient::cents($captured) !== null && $refunded >= ApiClient::cents($captured)
+                && ($refund['currency'] ?? null) === ($captured['currency'] ?? null);
+            $dispute  = is_array($payment['dispute'] ?? null) ? ($payment['dispute']['status'] ?? null) : null;
+
+            return match (true) {
+                $refunded > 0 && $whole                             => 'refunded',
+                $dispute === 'lost'                                 => 'lost',
+                $refunded > 0 || $dispute === 'open'                => 'noted',
+                ($payment['readyForFulfillment'] ?? false) === true => 'paid',
+                default                                             => 'held',
+            };
         }
 
-        // Map Paymenthood states to J2Commerce's NATIVE order statuses (defaults:
-        // 1=Confirmed, 3=Failed, 4=Pending). J2Commerce ships no "Refunded" or
-        // "Disputed" status, so refunds and disputes both map to Failed.
-        $newStatus = match ($paymentState) {
-            'captured'                       => (int) $this->params->get('payment_status_success', 1),
-            'failed', 'refunded', 'disputed' => (int) $this->params->get('payment_status_failed', 3),
-            default                          => (int) $this->params->get('payment_status_pending', 4),
+        return match ($status) {
+            'created', 'pending', 'authorized' => 'pending',
+            'failed', 'canceled', 'expired'    => $status,
+            default                            => 'unknown',
+        };
+    }
+
+    /** A payment's state in a line: kept on the order (transaction_status) and written in its history. */
+    private static function summaryOf(array $payment): string
+    {
+        $parts = [is_string($payment['status'] ?? null) ? $payment['status'] : 'unknown'];
+
+        if (is_array($payment['refundedAmount'] ?? null)) {
+            $parts[] = 'refunded ' . ($payment['refundedAmount']['value'] ?? '') . ' ' . ($payment['refundedAmount']['currency'] ?? '');
+        }
+
+        if (is_array($payment['dispute'] ?? null)) {
+            $parts[] = 'dispute ' . ($payment['dispute']['status'] ?? '');
+        }
+
+        if (is_array($payment['review'] ?? null) && ($payment['review']['status'] ?? null) === 'held') {
+            $parts[] = 'held for review';
+        }
+
+        if (is_string($payment['pendingOperation'] ?? null)) {
+            $parts[] = $payment['pendingOperation'] . ' on its way';
+        }
+
+        // PaymentHood's words alone, as the order's history shows them.
+        return substr((string) preg_replace('/[^A-Za-z0-9 .,_-]/', '', implode(', ', $parts)), 0, 255);
+    }
+
+    /**
+     * The payment bound to an order: its app, its id, and the revision of it the order last took ('' where none was
+     * told). Null where none is.
+     */
+    private static function recordOf(object $order): ?array
+    {
+        $details = json_decode((string) ($order->transaction_details ?? ''), true);
+        $record  = is_array($details) ? ($details['paymenthood'] ?? null) : null;
+
+        return is_array($record) && is_string($record['appId'] ?? null) && is_string($record['paymentId'] ?? null)
+            && $record['appId'] !== '' && $record['paymentId'] !== ''
+            ? ['appId' => $record['appId'], 'paymentId' => $record['paymentId'],
+                'revision' => is_string($record['revision'] ?? null) ? $record['revision'] : '']
+            : null;
+    }
+
+    /**
+     * Bind a payment to the order as its own: J2Commerce's transaction id, and the app it was made in, with the revision
+     * of it the order takes now.
+     */
+    private static function recordPayment(object $order, string $appId, string $paymentId, string $revision): void
+    {
+        $order->transaction_id      = $paymentId;
+        $order->transaction_details = (string) json_encode(['paymenthood' => ['appId' => $appId, 'paymentId' => $paymentId,
+            'revision' => $revision]]);
+    }
+
+    /** A payment's revision ('' where it has none of digits): it grows at each change of the payment. */
+    private static function revisionOf(array $payment): string
+    {
+        $revision = $payment['revision'] ?? null;
+
+        return is_string($revision) && preg_match('/^[0-9]{1,30}$/D', $revision) === 1 ? ltrim($revision, '0') : '';
+    }
+
+    /** Whether a revision is older than another, both told; compared as numbers of any length. */
+    private static function isOlderRevision(string $revision, string $than): bool
+    {
+        if ($revision === '' || $than === '') {
+            return false;
+        }
+
+        return strlen($revision) !== strlen($than) ? strlen($revision) < strlen($than) : strcmp($revision, $than) < 0;
+    }
+
+    /**
+     * Whether a payment may act on the order (and be bound to it): an order of this payment method, bound to this
+     * payment of this app or to none, and holding no other gateway's transaction. Why not is logged.
+     */
+    private function mayTake(object $order, string $appId, string $paymentId, string $trigger): bool
+    {
+        $record = self::recordOf($order);
+        $reason = match (true) {
+            ($order->orderpayment_type ?? '') !== $this->_name
+                => 'the order is not one of this payment method',
+            $record !== null && ($record['paymentId'] !== $paymentId || $record['appId'] !== $appId)
+                => 'the order holds another payment (' . $record['paymentId'] . ')',
+            $record === null && !in_array((string) ($order->transaction_id ?? ''), ['', $paymentId], true)
+                => 'the order holds another transaction',
+            default
+                => '',
         };
 
-        if ((int) $order->order_state_id === $newStatus) {
-            $this->log($trigger . ' skipped - already at status ' . $newStatus . '. orderId=' . $order->order_id);
-            return 'skipped';
+        if ($reason !== '') {
+            $this->log($trigger . ' skipped - the payment is not the order\'s own: ' . $reason . '. orderId='
+                . self::loggedOrderId((string) $order->order_id) . ' paymentId=' . $paymentId, Log::WARNING);
         }
 
-        $order->order_state_id = $newStatus;
+        return $reason === '';
+    }
 
-        if (!$order->store()) {
-            $this->log($trigger . ' save failed: ' . $order->getError(), Log::ERROR);
-            return 'not_found';
+    /**
+     * Bind the payment the pay action made (or found) to the order, under the lock of its row: only where it may take it
+     * (mayTake), so never in place of another binding. Where the buyer is sent to pay it, a New order goes to pending,
+     * its history noting it. A settled order never does.
+     *
+     * @return string 'bound' (the order holds the payment), 'other' (it may not), 'missing' or 'failed' (not written).
+     */
+    private function takePayment(string $orderId, array $payment, bool $initiated): string
+    {
+        $appId     = $this->getActiveCredentials()['app_id'];
+        $paymentId = (string) $payment['paymentId'];
+        $summary   = self::summaryOf($payment);
+        $revision  = self::revisionOf($payment);
+
+        return $this->changeOrder($orderId, function (object $order) use (
+            $appId, $paymentId, $summary, $revision, $initiated
+        ): array {
+            if (!$this->mayTake($order, $appId, $paymentId, 'Pay')) {
+                return ['result' => 'other'];
+            }
+
+            $store = self::recordOf($order) === null;
+
+            if ($store) {
+                self::recordPayment($order, $appId, $paymentId, $revision);
+            }
+
+            if (!$initiated || (int) $order->order_state_id !== self::J2COMMERCE_STATUS_NEW) {
+                return ['result' => 'bound', 'store' => $store];
+            }
+
+            // What the order's history last told of its payment goes with the line that tells it.
+            $order->order_state_id     = (int) $this->params->get('payment_status_pending', 4);
+            $order->transaction_status = $summary;
+
+            return ['result' => 'bound', 'store' => true, 'comment' => Text::sprintf(
+                'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_HISTORY_COMMENT', 'PaymentInitiated', $summary, 'paymentId=' . $paymentId
+            )];
+        });
+    }
+
+    /**
+     * Apply a payment to the order its reference names, under the lock of the order's row (changeOrder), so it is judged
+     * on the order as it is now, never on an earlier read of it:
+     *
+     * - Only the order's own payment acts on it (mayTake): the one bound to it, or, where none is, this one.
+     * - The payment is read again there, by its id from its app, and judged on that read: an older read (an event's, a
+     *   return's) never undoes what a newer one did. A read older than the revision the order last took is passed over.
+     * - It moves the order only as statusFor allows: a settled order never goes back to pending, a payment that ended
+     *   unpaid ends only an order still waiting for payment, and only a capture of the order's total confirms it.
+     * - A part refunded or a dispute opened changes no status: the history of the order it is bound to notes it, once.
+     * - It is bound to the order only with a change it makes, so a payment the rules turn away is never the order's.
+     *
+     * @return array{result: string, payment: array|null} The result: 'changed', 'noted', 'skipped', 'other' (not the
+     *         order's own), 'unknown' (not read again, or of a status this version does not know: nothing done),
+     *         'missing' (no such order) or 'failed' (not written); and the payment as read under the lock.
+     */
+    private function applyPayment(string $orderId, string $paymentId, string $mode, string $trigger, bool $terminalOnly): array
+    {
+        $appId = $this->connection()[$mode . '_app_id'];
+        $read  = null;
+
+        $result = $this->changeOrder($orderId, function (object $order) use (
+            $orderId, $paymentId, $mode, $appId, $trigger, $terminalOnly, &$read
+        ): array {
+            if (!$this->mayTake($order, $appId, $paymentId, $trigger)) {
+                return ['result' => 'other'];
+            }
+
+            $payment = $this->api($mode)->getPayment($paymentId)['payment'];
+
+            if ($payment === null || ($payment['referenceId'] ?? null) !== $orderId) {
+                $this->log($trigger . ' skipped - the payment could not be read again under the order\'s lock. orderId='
+                    . self::loggedOrderId($orderId) . ' paymentId=' . $paymentId, Log::WARNING);
+
+                return ['result' => 'unknown'];
+            }
+
+            $read     = $payment;
+            $record   = self::recordOf($order);
+            $revision = self::revisionOf($payment);
+            $state    = self::stateOf($payment);
+
+            if ($record !== null && self::isOlderRevision($revision, $record['revision'])) {
+                $this->log($trigger . ' skipped - a revision of the payment older than the order took. orderId='
+                    . self::loggedOrderId($orderId) . ' paymentId=' . $paymentId);
+
+                return ['result' => 'skipped'];
+            }
+
+            if ($state === 'unknown') {
+                $this->log($trigger . ' skipped - a payment status this version does not know. orderId='
+                    . self::loggedOrderId($orderId), Log::WARNING);
+
+                return ['result' => 'unknown'];
+            }
+
+            if ($terminalOnly && !in_array($state, self::TERMINAL_STATES, true)) {
+                $this->log($trigger . ' skipped - non-terminal state. paymentState=' . $state);
+
+                return ['result' => 'skipped'];
+            }
+
+            $summary = self::summaryOf($payment);
+            $status  = $this->statusFor($order, $payment, $state, $trigger);
+            $noted   = $status === null && $state === 'noted' && $record !== null
+                && (string) ($order->transaction_status ?? '') !== $summary;
+
+            if ($status === null && !$noted) {
+                return ['result' => 'skipped'];
+            }
+
+            // Bound now, its rules passed, at the revision it was taken at; and what the order's history last told of its
+            // payment goes with the line that tells it, so the same is never noted twice.
+            self::recordPayment($order, $appId, $paymentId, $revision);
+            $order->transaction_status = $summary;
+
+            if ($status !== null) {
+                $order->order_state_id = $status;
+            }
+
+            return [
+                'result'  => $status !== null ? 'changed' : 'noted',
+                'store'   => true,
+                'comment' => Text::sprintf('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_HISTORY_COMMENT', $trigger, $summary,
+                    'paymentId=' . $paymentId),
+            ];
+        });
+
+        return ['result' => $result, 'payment' => $read];
+    }
+
+    /**
+     * The status a payment moves the order to, or null where it moves it to none (and why is logged):
+     *
+     * - paid: the success status, from New, pending, failed or cancelled (a payment taken late), and only where it holds
+     *   the order's total in the order's currency;
+     * - refunded in whole, or its dispute lost: the failed status, from any but that;
+     * - failed or expired: the failed status, canceled: the cancelled one, both only for an order still waiting for payment;
+     * - not paid yet: pending, from New alone, so a settled order never goes back to pending;
+     * - anything else (noted, held, unknown): none.
+     */
+    private function statusFor(object $order, array $payment, string $state, string $trigger): ?int
+    {
+        $current   = (int) $order->order_state_id;
+        $success   = (int) $this->params->get('payment_status_success', 1);
+        $pending   = (int) $this->params->get('payment_status_pending', 4);
+        $failed    = (int) $this->params->get('payment_status_failed', 3);
+        $cancelled = (int) $this->params->get('payment_status_cancelled', 6);
+
+        [$status, $allowed] = match ($state) {
+            'paid'              => [$success, in_array($current, [self::J2COMMERCE_STATUS_NEW, $pending, $failed, $cancelled], true)],
+            'refunded', 'lost'  => [$failed, true],
+            'failed', 'expired' => [$failed, $this->isAwaitingPayment($current)],
+            'canceled'          => [$cancelled, $this->isAwaitingPayment($current)],
+            'pending'           => [$pending, $current === self::J2COMMERCE_STATUS_NEW],
+            default             => [null, false],
+        };
+
+        if ($status === null || $status === $current) {
+            return null;
         }
 
-        $comment = Text::sprintf(
-            'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_HISTORY_COMMENT',
-            $trigger,
-            $paymentState,
-            $transactionId !== '' ? $transactionId : (string) $phPaymentId
-        );
+        if (!$allowed) {
+            $this->log($trigger . ' skipped - the order\'s status ' . $current . ' does not take the payment\'s ' . $state
+                . '. orderId=' . $order->order_id);
 
-        OrderHistoryHelper::add(
-            orderId: (string) $order->order_id,
-            comment: $comment,
-            orderStateId: $newStatus,
-        );
+            return null;
+        }
 
-        $this->log($trigger . ' completed. orderId=' . $order->order_id . ' state=' . $paymentState . ' newStatus=' . $newStatus);
+        if ($state === 'paid' && !$this->coversOrder($order, $payment)) {
+            $this->log($trigger . ' skipped - the payment holds less than the order\'s total, or another currency, so the'
+                . ' order is not confirmed. orderId=' . $order->order_id, Log::WARNING);
 
-        return 'changed';
+            return null;
+        }
+
+        return $status;
+    }
+
+    /**
+     * Whether a payment's captured amount, in the order's currency, is at least the order's total. A payment that tells
+     * no captured amount never covers it: its amount is what was asked, not what was taken.
+     */
+    private function coversOrder(object $order, array $payment): bool
+    {
+        $captured = is_array($payment['capturedAmount'] ?? null) ? $payment['capturedAmount'] : null;
+        $currency = strtoupper((string) ($order->currency_code ?? $order->order_currency_code ?? ''));
+        $cents    = ApiClient::cents($captured);
+
+        return $cents !== null && ($captured['currency'] ?? null) === $currency
+            && $cents >= (int) round((float) ($order->order_total ?? 0) * 100);
+    }
+
+    /**
+     * Change an order under a lock of its row (SELECT ... FOR UPDATE in a transaction): it is read again there, so what
+     * changes it is judged on the order as it is now, never on an earlier read of it, this request's or another's; and
+     * J2Commerce's store() then writes it, its own side effects with it (stock, downloads, its events and history). The
+     * history's line of the change is written in the same transaction, before the order: the order never keeps what the
+     * line tells (its transaction_status) without the line.
+     *
+     * @param callable(object): ?array $change Sets what it changes on the order it is given and answers ['result' => ...,
+     *                                         'store' => bool, 'comment' => the history's line where one is due], or null
+     *                                         for no change.
+     *
+     * @return string The change's result ('skipped' for none); 'missing' for no such order; 'failed' where the order could
+     *                not be written.
+     */
+    private function changeOrder(string $orderId, callable $change): string
+    {
+        $db      = $this->getDatabase();
+        $order   = null;
+        $outcome = ['result' => 'missing'];
+
+        try {
+            $db->transactionStart();
+
+            $lock = $db->getQuery(true)
+                ->select($db->quoteName('order_state_id'))
+                ->from($db->quoteName(self::ORDERS_TABLE))
+                ->where($db->quoteName('order_id') . ' = ' . $db->quote($orderId));
+            $db->setQuery($lock . ' FOR UPDATE')->loadResult();
+
+            $order = $this->loadOrder($orderId);
+
+            if ($order !== null) {
+                $outcome = $change($order) ?? ['result' => 'skipped'];
+            }
+
+            if ($order !== null && ($outcome['comment'] ?? null) !== null) {
+                OrderHistoryHelper::add(
+                    orderId: $orderId,
+                    comment: $outcome['comment'],
+                    orderStateId: (int) $order->order_state_id,
+                );
+            }
+
+            if (($outcome['store'] ?? false) && !$order->store()) {
+                throw new \RuntimeException('J2Commerce did not store the order.');
+            }
+
+            $db->transactionCommit();
+        } catch (\Throwable $e) {
+            try {
+                $db->transactionRollback();
+            } catch (\Throwable $ignored) {
+                // The rollback of a transaction that did not start: nothing was written.
+            }
+
+            // The kind of the error alone: a database error's text can quote the statement.
+            $this->log('The order could not be changed (' . get_class($e) . '). orderId=' . self::loggedOrderId($orderId),
+                Log::ERROR);
+
+            return 'failed';
+        }
+
+        if (($outcome['result'] ?? '') === 'changed') {
+            $this->log('Order ' . self::loggedOrderId($orderId) . ': status ' . (int) $order->order_state_id . '.');
+        }
+
+        return $outcome['result'];
+    }
+
+    /**
+     * The state the result page shows: an order the shop has confirmed is confirmed, whatever PaymentHood says now or
+     * whether it can be asked; so is one the shop has taken further (processed, shipped, delivered) whose payment is
+     * captured in full and ready; else the payment's, where there is one of the order's; else the order's own.
+     */
+    private function displayStateOf(object $order, ?array $payment): string
+    {
+        $status    = (int) $order->order_state_id;
+        $state     = $payment === null ? '' : self::stateOf($payment);
+        $failed    = (int) $this->params->get('payment_status_failed', 3);
+        $cancelled = (int) $this->params->get('payment_status_cancelled', 6);
+        $before    = [self::J2COMMERCE_STATUS_NEW, (int) $this->params->get('payment_status_pending', 4), $failed, $cancelled];
+        $furthered = $state === 'paid' && !in_array($status, $before, true) && $this->coversOrder($order, $payment);
+
+        return match (true) {
+            $status === (int) $this->params->get('payment_status_success', 1) => 'paid',
+            $furthered                                                        => 'paid',
+            // Taken at PaymentHood, and not confirmed here (yet, or for a shortfall): awaiting confirmation.
+            $state === 'paid'                                                 => 'pending',
+            $state !== ''                                                     => $state,
+            $status === $failed                                               => 'failed',
+            $status === $cancelled                                            => 'canceled',
+            default                                                           => 'pending',
+        };
     }
 
     private function isLocalhostUrl(string $url): bool
@@ -1747,6 +2633,20 @@ JS;
     {
         $vars                 = new \stdClass();
         $vars->service_card   = $this->buildServiceUnavailableCard();
+
+        return $this->renderLayout('postpayment', $vars);
+    }
+
+    /**
+     * A card of what the pay action could not do, by its texts' key (PLG_..._<key>_TITLE, _SUB, _MESSAGE): could not be
+     * started (PAYMENT_ERROR), could not be opened now (PAYMENT_RETRY), a currency no gateway takes (CURRENCY), the
+     * store's to finish (CONTACT: the order's one payment ended, or is of another total); with the retry, the pay action
+     * for the same order, where trying again can help.
+     */
+    private function renderPaymentError(object $order, string $key, bool $retry): string
+    {
+        $vars               = new \stdClass();
+        $vars->service_card = $this->buildPaymentErrorCard($retry ? $this->payActionUrl($order) : '', $key);
 
         return $this->renderLayout('postpayment', $vars);
     }
@@ -1864,7 +2764,7 @@ JS;
                 . '<div>'
                 . '<p id="ph-localhost-warn-title">Webhook delivery unavailable</p>'
                 . '<p>Your store is running on a <strong>localhost / private network URL</strong>. Payment webhooks cannot reach this address from outside your machine. Use a public domain or a tunnel (Cloudflare Tunnel, ngrok) before accepting live payments.</p>'
-                . '<a href="https://github.com/paymenthood/paymenthood-docs/blob/main/CLOUDFLARE-TUNNEL-INSTRUCTIONS.md" target="_blank" rel="noopener noreferrer">Learn how to set up a Cloudflare Tunnel &rarr;</a>'
+                . '<a href="https://www.paymenthood.com/docs/test-your-checkout/#local-store" target="_blank" rel="noopener noreferrer">Learn how to set up a Cloudflare Tunnel &rarr;</a>'
                 . '</div>'
                 . '</div>';
         }
@@ -1882,7 +2782,7 @@ JS;
         if (empty($methods) || $cards === '') {
             return $css . $localhostBanner
                 . '<div id="ph-wrap"><div id="ph-card"><div id="ph-card-header"><div class="ph-brand">'
-                . '<img src="' . $logoUrl . '" alt="Paymenthood" class="ph-brand-logo">'
+                . '<img src="' . $logoUrl . '" alt="PaymentHood" class="ph-brand-logo">'
                 . '</div></div><div id="ph-card-body"><div class="ph-redirect-msg" style="margin-bottom:0">'
                 . '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>'
                 . '<span>' . htmlspecialchars(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_SERVICE_UNAVAILABLE'), ENT_QUOTES, 'UTF-8') . '</span>'
@@ -1905,7 +2805,7 @@ JS;
 
         return $css . $localhostBanner
             . '<div id="ph-wrap"><div id="ph-card">'
-            . '<div id="ph-card-header"><div class="ph-brand"><img src="' . $logoUrl . '" alt="Paymenthood" class="ph-brand-logo"></div></div>'
+            . '<div id="ph-card-header"><div class="ph-brand"><img src="' . $logoUrl . '" alt="PaymentHood" class="ph-brand-logo"></div></div>'
             . '<div id="ph-card-body">'
             . '<div class="ph-methods">' . $cards . '</div>'
             . '<div class="ph-divider"></div>'
@@ -1932,8 +2832,9 @@ JS;
             default => '$',
         };
 
-        $isConfirmed = ($paymentState === 'captured');
-        $isFailed    = in_array($paymentState, ['failed', 'disputed'], true);
+        // The words of displayStateOf: a payment that ended unpaid, or was taken back, shows as failed.
+        $isConfirmed = ($paymentState === 'paid');
+        $isFailed    = in_array($paymentState, ['failed', 'canceled', 'expired', 'refunded', 'lost'], true);
 
         if ($isConfirmed) {
             $headerTitle = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_RESULT_SUCCESS_TITLE');
@@ -2009,7 +2910,7 @@ JS;
     <div class="phrc-rows">
       <div class="phrc-row"><span class="phrc-lbl">Order</span><span class="phrc-val">{$sandboxHtml} {$orderIdSafe}</span></div>
       <div class="phrc-row"><span class="phrc-lbl">Date</span><span class="phrc-val">{$dateSafe}</span></div>
-      <div class="phrc-row"><span class="phrc-lbl">Payment Method</span><span class="phrc-val">Paymenthood</span></div>
+      <div class="phrc-row"><span class="phrc-lbl">Payment Method</span><span class="phrc-val">PaymentHood</span></div>
     </div>
     <div class="phrc-badge"><span class="phrc-dot"></span>{$badgeText}</div>
     {$continueBtn}
@@ -2052,15 +2953,16 @@ HTML;
     }
 
     /**
-     * Friendly error card shown in the checkout area when the hosted-payment
-     * session could not be created (e.g. the API returned an error). No charge
-     * has been made, so we reassure the buyer and offer a one-click retry.
+     * Friendly error card shown in the checkout area when the payment could not
+     * be started or its page opened. No charge has been made (making a payment or
+     * its session charges nothing), so we reassure the buyer and offer a one-click
+     * retry where one can help. $key names its texts (see renderPaymentError).
      */
-    private function buildPaymentErrorCard(string $retryUrl): string
+    private function buildPaymentErrorCard(string $retryUrl, string $key = 'PAYMENT_ERROR'): string
     {
-        $title    = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_PAYMENT_ERROR_TITLE');
-        $sub      = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_PAYMENT_ERROR_SUB');
-        $msg      = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_PAYMENT_ERROR_MESSAGE');
+        $title    = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_' . $key . '_TITLE');
+        $sub      = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_' . $key . '_SUB');
+        $msg      = Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_' . $key . '_MESSAGE');
         $retryTxt = htmlspecialchars(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_PAYMENT_ERROR_RETRY'), ENT_QUOTES, 'UTF-8');
 
         $retryBtn = $retryUrl !== ''

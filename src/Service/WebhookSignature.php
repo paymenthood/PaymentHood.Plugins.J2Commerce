@@ -1,8 +1,8 @@
 <?php
 /**
- * The check of a webhook's signature. PaymentHood signs every webhook as the Standard Webhooks specification says, with
- * the signing secret of the app it comes from, in the headers webhook-id, webhook-timestamp and webhook-signature. (It
- * sends an older X-...-Signature header too, for another plugin's older check; that one is not read here.)
+ * The check of a payment event's signature. PaymentHood signs every event as the Standard Webhooks specification says,
+ * with the signing secret of the app's shop it comes from, in the headers webhook-id, webhook-timestamp and
+ * webhook-signature.
  *
  * Pure: no I/O, no globals, the time passed in. So tests/webhook-order-check.php checks it without Joomla.
  */
@@ -61,7 +61,7 @@ final class WebhookSignature
     /**
      * Whether a webhook carries PaymentHood's signature of its id, its time and its body.
      *
-     * @param string   $secret          The app's webhookSigningSecret, as PaymentHood gave it at the connect.
+     * @param string   $secret          The app's webhookSigningSecret (whsec_...), as PaymentHood gave it at the connect.
      * @param string   $rawBody         The body exactly as read from php://input: JSON encoded again has other bytes.
      * @param int      $now             The shop's clock, in Unix seconds.
      * @param int|null $clockDifference Set to the shop's clock minus the signed time, in seconds, once that time could

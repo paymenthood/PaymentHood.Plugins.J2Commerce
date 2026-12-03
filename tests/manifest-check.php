@@ -43,9 +43,13 @@ $servers = $manifest->updateservers->server ?? array();
 check('the manifest names one update server, the website\'s for this plugin', count($servers) === 1
     && (string) $servers[0]['type'] === 'extension' && trim((string) $servers[0]) === UPDATE_SERVER);
 
-if (preg_match('/^\| Version \| (\S+) \|/m', file_get_contents("$root/README.md"), $match) === 1) {
-    check("README.md's table names the manifest's version ($version)", $match[1] === $version);
-}
+// Every other place that states the version: the README's table (which pads its cells, as a Markdown table may) and
+// the newest entry of its version history.
+$readme = (string) file_get_contents("$root/README.md");
+check("README.md's table names the manifest's version ($version)",
+    preg_match('/^\| Version +\| (\S+) +\|/m', $readme, $match) === 1 && $match[1] === $version);
+check("README.md's version history starts with the manifest's version ($version)",
+    preg_match('/^## Version history\s+- \*\*(\S+)\*\*/m', $readme, $match) === 1 && $match[1] === $version);
 
 echo "\n" . ($failures === 0 ? 'All checks passed.' : "$failures check(s) FAILED.") . "\n";
 
