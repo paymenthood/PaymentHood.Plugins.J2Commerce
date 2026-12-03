@@ -190,14 +190,19 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
 
     /**
      * The store's default currency as its ISO 4217 code in capitals: J2Commerce's config_currency, which it keeps in its
-     * component's params since 6.2.3 dropped its configurations table, and reads there with USD as its default
-     * (ConfigHelper::getDefaultCurrency), so a store that never ran J2Commerce's setup charges in USD; '' where it can't
-     * be read or is no code.
+     * component's params since 6.2.3 dropped its configurations table, and in that table before (read where the params
+     * name none); USD where neither does, as ConfigHelper::getDefaultCurrency reads it, so a store that never ran
+     * J2Commerce's setup charges in USD; '' where it can't be read or is no code.
      */
-    public static function storeCurrencyOf(): string
+    public static function storeCurrencyOf(?DatabaseInterface $db = null): string
     {
         try {
-            $code = strtoupper(trim((string) ComponentHelper::getParams('com_j2commerce')->get('config_currency', 'USD')));
+            $code = ComponentHelper::getParams('com_j2commerce')->get('config_currency');
+            if (!is_string($code) || trim($code) === '') {
+                $code = self::tableCurrencyOf($db) ?? 'USD';
+            }
+
+            $code = strtoupper(trim($code));
         } catch (\Throwable $e) {
             return '';
         }
@@ -205,11 +210,31 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
         return preg_match('/^[A-Z]{3}$/D', $code) === 1 ? $code : '';
     }
 
+    // J2Commerce before 6.2.3: config_currency in its configurations table; null where there is no such table or row
+    private static function tableCurrencyOf(?DatabaseInterface $db): ?string
+    {
+        if ($db === null) {
+            return null;
+        }
+
+        try {
+            $query = $db->getQuery(true)
+                ->select($db->quoteName('config_meta_value'))
+                ->from($db->quoteName('#__j2commerce_configurations'))
+                ->where($db->quoteName('config_meta_key') . ' = ' . $db->quote('config_currency'));
+            $code  = $db->setQuery($query)->loadResult();
+        } catch (\Throwable $e) {
+            return null;
+        }
+
+        return is_string($code) && trim($code) !== '' ? $code : null;
+    }
+
     /** The store's default currency (storeCurrencyOf), as the connect names it; a read that fails sends none. */
     private function storeCurrency(): string
     {
         try {
-            return self::storeCurrencyOf();
+            return self::storeCurrencyOf($this->getDatabase());
         } catch (\Throwable $e) {
             return '';
         }
@@ -2700,7 +2725,7 @@ JS;
             : '';
         $drawn = [];
         foreach ($profiles as $profile) {
-            $name = is_array($profile) ? (string) ($profile['providerType'] ?? '') : '';
+            $name = is_array($profile) && is_string($profile['providerType'] ?? null) ? $profile['providerType'] : '';
             $type = strtolower($name);
             if ($type === '' || isset($drawn[$type])) {
                 continue;
