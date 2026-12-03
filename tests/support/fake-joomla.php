@@ -769,6 +769,33 @@ namespace Joomla\CMS {
     }
 }
 
+namespace Joomla\CMS\Component {
+    // com_j2commerce's params, where J2Commerce 6.2.3 and later keep the store's currency (config_currency)
+    class ComponentHelper
+    {
+        public static array $params = [];
+        public static bool $throws = false;
+
+        public static function getParams(string $option): object
+        {
+            if (self::$throws) {
+                throw new \RuntimeException('the component is not installed');
+            }
+
+            return new class(self::$params[$option] ?? []) {
+                public function __construct(private array $values)
+                {
+                }
+
+                public function get(string $key, $default = null)
+                {
+                    return $this->values[$key] ?? $default;
+                }
+            };
+        }
+    }
+}
+
 namespace Joomla\CMS\Uri {
 
     use PaymenthoodChecks\World;

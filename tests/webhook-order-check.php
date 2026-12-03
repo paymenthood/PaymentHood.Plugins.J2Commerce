@@ -1171,6 +1171,24 @@ check('a gateway takes the cart\'s currency: the method is offered', $state['res
 check('the gateways asked for are the active app\'s, of the cart\'s currency, with its key', ($asked['url'] ?? '')
     === 'https://merchant-api.paymenthood.com/v2/apps/' . SANDBOX_APP . '/payment-profiles?currency=USD'
     && ($asked['headers']['Authorization'] ?? '') === 'Bearer ' . SANDBOX_KEY);
+// The connect and the setup card name the store's currency as J2Commerce keeps it since 6.2.3: its component's
+// config_currency, USD where the store never set it; one that is no code, or a component that can't be read, names none.
+$currencyOf = function ($params, bool $throws = false): string {
+    \Joomla\CMS\Component\ComponentHelper::$params = $params === null ? [] : ['com_j2commerce' => $params];
+    \Joomla\CMS\Component\ComponentHelper::$throws = $throws;
+    $code = \J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Extension\Paymenthood::storeCurrencyOf();
+    \Joomla\CMS\Component\ComponentHelper::$params = [];
+    \Joomla\CMS\Component\ComponentHelper::$throws = false;
+
+    return $code;
+};
+check('the store\'s currency is J2Commerce\'s config_currency in its component\'s params, in capitals; USD where never set',
+    $currencyOf(['config_currency' => 'eur']) === 'EUR' && $currencyOf(['config_currency' => ' GBP ']) === 'GBP'
+    && $currencyOf([]) === 'USD' && $currencyOf(null) === 'USD');
+check('a currency that is no code, or a component that can\'t be read, names none',
+    $currencyOf(['config_currency' => 'EURO']) === '' && $currencyOf(['config_currency' => '978']) === ''
+    && $currencyOf(['config_currency' => 'eur'], true) === '');
+
 $state = options(['currency_code' => 'eur'], [['GET', '/payment-profiles?currency=EUR', 200, '[]']]);
 check('none takes it (another currency, asked as EUR): not offered, and the log says so', $state['result'] === false
     && count($state['httpCalls']) === 1 && logsWith($state, 'Payment options:') === ['Payment options: not offered, no gateway takes'

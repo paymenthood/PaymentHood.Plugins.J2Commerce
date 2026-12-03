@@ -195,7 +195,7 @@ class SetupbuttonField extends FormField
     private static function storeCurrency(): string
     {
         try {
-            return Paymenthood::storeCurrencyOf(Factory::getContainer()->get(DatabaseInterface::class));
+            return Paymenthood::storeCurrencyOf();
         } catch (\Throwable $e) {
             return '';
         }

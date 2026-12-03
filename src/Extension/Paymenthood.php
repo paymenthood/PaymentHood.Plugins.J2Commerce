@@ -41,6 +41,7 @@ use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ApiClient;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ConnectionStore;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\OrderProof;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\WebhookSignature;
+use Joomla\CMS\Component\ComponentHelper;
 use Joomla\CMS\Factory;
 use Joomla\CMS\Language\Language;
 use Joomla\CMS\Language\Text;
@@ -188,22 +189,15 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
     }
 
     /**
-     * Whether a gateway of the active app takes payments in the currency, as GET /v2/apps/{appId}/payment-profiles lists
-     * them; asked once per request and currency. A currency none takes, or a list that can't be read now, offers nothing.
+     * The store's default currency as its ISO 4217 code in capitals: J2Commerce's config_currency, which it keeps in its
+     * component's params since 6.2.3 dropped its configurations table, and reads there with USD as its default
+     * (ConfigHelper::getDefaultCurrency), so a store that never ran J2Commerce's setup charges in USD; '' where it can't
+     * be read or is no code.
      */
-    /**
-     * The store's default currency as its ISO 4217 code in capitals, from J2Commerce's own configuration (config_currency,
-     * as J2Store kept it; a J2Store table a migrated site still holds is never read, as it may be stale); '' where it can't
-     * be read, an install that keeps it elsewhere among them.
-     */
-    public static function storeCurrencyOf(DatabaseInterface $db): string
+    public static function storeCurrencyOf(): string
     {
         try {
-            $query = $db->getQuery(true)
-                ->select($db->quoteName('config_meta_value'))
-                ->from($db->quoteName('#__j2commerce_configurations'))
-                ->where($db->quoteName('config_meta_key') . ' = ' . $db->quote('config_currency'));
-            $code  = strtoupper(trim((string) $db->setQuery($query)->loadResult()));
+            $code = strtoupper(trim((string) ComponentHelper::getParams('com_j2commerce')->get('config_currency', 'USD')));
         } catch (\Throwable $e) {
             return '';
         }
@@ -215,12 +209,16 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
     private function storeCurrency(): string
     {
         try {
-            return self::storeCurrencyOf($this->getDatabase());
+            return self::storeCurrencyOf();
         } catch (\Throwable $e) {
             return '';
         }
     }
 
+    /**
+     * Whether a gateway of the active app takes payments in the currency, as GET /v2/apps/{appId}/payment-profiles lists
+     * them; asked once per request and currency. A currency none takes, or a list that can't be read now, offers nothing.
+     */
     private function takesCurrency(string $currency): bool
     {
         static $answers = [];
