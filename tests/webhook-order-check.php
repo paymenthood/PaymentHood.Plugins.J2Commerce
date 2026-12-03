@@ -156,6 +156,14 @@ function revisionOfA(array $state): string
     return (string) ($details['paymenthood']['revision'] ?? '');
 }
 
+/** The floor of order A's binding: the newest revision a request saw and could not take ('' for none). */
+function floorOfA(array $state): string
+{
+    $details = json_decode((string) ($state['orders'][ORDER_A]['transaction_details'] ?? ''), true);
+
+    return (string) ($details['paymenthood']['floor'] ?? '');
+}
+
 /** A payment of the merchant API v2, order A's, captured and ready to fulfil unless changed. */
 function payment(array $changes = []): array
 {
@@ -749,12 +757,12 @@ check('the payment is read at the merchant API v2 by its id, with the sandbox ap
     . ' order\'s lock', ($read['url'] ?? '') === 'https://merchant-api.paymenthood.com/v2/apps/' . SANDBOX_APP . '/payments/' . PAYMENT_ID
     && ($read['headers']['Authorization'] ?? '') === 'Bearer ' . SANDBOX_KEY && count($state['httpCalls']) === 2
     && $state['httpCalls'][1]['url'] === $read['url']);
-check('the order\'s history names the payment\'s id', ($state['history'][0]['comment'] ?? '')
-    === 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_HISTORY_COMMENT(Webhook process, captured, paymentId=' . PAYMENT_ID . ')');
+check('the order\'s history names the payment\'s id, and what it captured', ($state['history'][0]['comment'] ?? '')
+    === 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_HISTORY_COMMENT(Webhook process, captured 25.00 USD, paymentId=' . PAYMENT_ID . ')');
 check('the order is changed under its row\'s lock, in a transaction, its history\'s line in it', locked($state)
     && $state['transactions'] === ['start', 'commit']);
 check('and the payment is bound to it as its own: its id, its app, its state, and the revision it took',
-    recordOfA($state) === [PAYMENT_ID, SANDBOX_APP, 'captured'] && revisionOfA($state) === '639010134724410000');
+    recordOfA($state) === [PAYMENT_ID, SANDBOX_APP, 'captured 25.00 USD'] && revisionOfA($state) === '639010134724410000');
 
 $time  = (string) time();
 $state = webhook(['HTTP_AUTHORIZATION' => 'Bearer ' . SANDBOX_TOKEN], $hook, ['allHeaders' => [
@@ -821,7 +829,7 @@ $liveMode = ['sandbox' => '0'] + PARAMS;
 $state    = webhook(signedHeaders(LIVE_SIGNING_SECRET, $liveHook, null, LIVE_TOKEN), $liveHook, ['http' => $liveRead]);
 check('in sandbox mode, an event of the live app is taken with the live app\'s token, secret and key', $state['status'] === 200
     && (callTo($state, 'GET', '/v2/apps/' . LIVE_APP . '/')['headers']['Authorization'] ?? '') === 'Bearer ' . LIVE_KEY
-    && stateOf($state, ORDER_A) === 1 && recordOfA($state) === [PAYMENT_ID, LIVE_APP, 'captured'] && clean($state));
+    && stateOf($state, ORDER_A) === 1 && recordOfA($state) === [PAYMENT_ID, LIVE_APP, 'captured 25.00 USD'] && clean($state));
 $state = webhook(signedHeaders(LIVE_SIGNING_SECRET, $liveHook, null, LIVE_TOKEN), $liveHook, ['http' => $liveRead, 'params' => $liveMode]);
 check('and in live mode', $state['status'] === 200 && stateOf($state, ORDER_A) === 1 && clean($state));
 $state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['params' => $liveMode]);
@@ -881,8 +889,15 @@ $noPayment = event(SANDBOX_APP, 'payment.updated', ['revision' => '1']);
 $state     = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $noPayment), $noPayment);
 check('an event that names no payment: refused (400)', refusedEvent($state, 400, 'Webhook rejected - the event names no payment'));
 
+// One the shop will never act on is answered 200, skipped: any other answer is only sent again, for 10 days.
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['http' => [['GET', PAYMENT_ID, 404,
+    problem(404, 'notFound', 'Payment was not found.')]]]);
+check('PaymentHood has no such payment (404): answered 200, skipped, no order looked at', $state['status'] === 200
+    && json_decode($state['output'], true) === ['received' => true, 'result' => 'skipped'] && count($state['httpCalls']) === 1
+    && $state['orderLoads'] === [] && $state['orderWrites'] === [] && count(logsWith($state, 'Webhook skipped - the payment the event'
+    . ' names is none of the sandbox app\'s shop')) === 1 && clean($state));
+
 foreach ([
-    'PaymentHood has no such payment (404)'            => [[['GET', PAYMENT_ID, 404, problem(404, 'notFound', 'Payment was not found.')]], 404],
     'PaymentHood fails to answer (500)'                => [[['GET', PAYMENT_ID, 500, problem(500, 'internalError')]], 502],
     'PaymentHood cannot be reached'                    => [[], 502],
     'an answer of 200 that is no JSON'                 => [[['GET', PAYMENT_ID, 200, '<html>proxy</html>']], 502],
@@ -925,9 +940,10 @@ check('a payment that cannot be read again under the order\'s lock: answered 502
     && count(logsWith($state, 'could not be read again under the order\'s lock')) === 1 && clean($state));
 
 $state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['http' => [['GET', PAYMENT_ID, 200, paymentJson(['referenceId' => NO_ORDER])]]]);
-check('a payment whose reference names no order: refused (404), nothing changed', $state['status'] === 404
+check('a payment whose reference names no order (deleted, say): answered 200, skipped, nothing changed', $state['status'] === 200
+    && json_decode($state['output'], true) === ['received' => true, 'result' => 'skipped']
     && $state['orderLoads'] === [NO_ORDER] && $state['orderWrites'] === [] && $state['history'] === []
-    && count(logsWith($state, 'the payment\'s reference names no order')) === 1 && clean($state));
+    && count(logsWith($state, 'Webhook skipped - the payment\'s reference names no order')) === 1 && clean($state));
 
 // ---------------------------------------------------------------------------------------------------------------------
 section('Only the order\'s own payment acts on it, judged on the order as it is under its row\'s lock');
@@ -962,7 +978,6 @@ check('an order that holds another gateway\'s transaction: nothing changed or bo
 
 foreach ([
     'holds less than the order\'s total' => ['capturedAmount' => ['value' => '20.00', 'currency' => 'USD']],
-    'is held for review'                 => ['review' => ['status' => 'held', 'reasons' => ['velocity']], 'readyForFulfillment' => false],
     'tells no captured amount'           => ['capturedAmount' => null],
 ] as $what => $changes) {
     $state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => orders(4), 'http' => [['GET', PAYMENT_ID, 200,
@@ -972,33 +987,46 @@ foreach ([
         && (json_decode($state['output'], true)['result'] ?? '') === 'skipped' && clean($state));
 }
 
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => orders(4), 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['review' => ['status' => 'held', 'reasons' => ['velocity']], 'readyForFulfillment' => false])]]]);
+check('a payment held for review, of an order that holds no payment yet: the order stays pending, its history notes the hold,'
+    . ' and the payment is bound to it with the note', stateOf($state, ORDER_A) === 4 && (json_decode($state['output'], true)['result']
+    ?? '') === 'noted' && recordOfA($state) === [PAYMENT_ID, SANDBOX_APP, 'captured 25.00 USD, held for review']
+    && count($state['history']) === 1 && clean($state));
+
 // The payment is judged as PaymentHood holds it under the order's lock: an older read never undoes a newer one.
 $refunded = ['refundedAmount' => ['value' => '25.00', 'currency' => 'USD'], 'readyForFulfillment' => false,
     'revision' => '639010134724420000'];
-$state    = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, [
-    'orders' => recorded(3, PAYMENT_ID, SANDBOX_APP, 'captured, refunded 25.00 USD'),
+$failedBy = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(1, PAYMENT_ID, SANDBOX_APP, 'captured 25.00 USD'),
+    'http' => [['GET', PAYMENT_ID, 200, paymentJson($refunded)]]]);
+check('a confirmed order whose payment is refunded in whole fails, its line naming the refund', stateOf($failedBy, ORDER_A) === 3
+    && recordOfA($failedBy)[2] === 'captured 25.00 USD, refunded 25.00 USD' && count($failedBy['history']) === 1 && clean($failedBy));
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, [
+    'orders' => $failedBy['orders'],
     'http'   => [['GET', PAYMENT_ID, 200, paymentJson(), 1], ['GET', PAYMENT_ID, 200, paymentJson($refunded)]],
 ]);
 check('a capture read before the payment was refunded, which the read under the lock shows refunded: the refunded'
-    . ' order is never confirmed again', $state['status'] === 200 && stateOf($state, ORDER_A) === 3 && $state['orderWrites'] === []
-    && $state['history'] === [] && count($state['httpCalls']) === 2 && clean($state));
+    . ' order is never confirmed again, nor noted again', $state['status'] === 200 && stateOf($state, ORDER_A) === 3
+    && $state['orderWrites'] === [] && $state['history'] === [] && count($state['httpCalls']) === 2 && clean($state));
 $state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, [
-    'orders' => recorded(3, PAYMENT_ID, SANDBOX_APP, 'captured, refunded 25.00 USD', '639010134724420000'),
+    'orders' => recorded(3, PAYMENT_ID, SANDBOX_APP, 'captured 25.00 USD, refunded 25.00 USD', '639010134724420000'),
 ]);
 check('a payment read at a revision older than the one the order took is passed over', stateOf($state, ORDER_A) === 3
     && $state['orderWrites'] === [] && (json_decode($state['output'], true)['result'] ?? '') === 'skipped'
     && count(logsWith($state, 'older than the order took')) === 1 && clean($state));
 $state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, [
-    'orders' => recorded(1, PAYMENT_ID, SANDBOX_APP, 'captured', '639010134724410000'),
+    'orders' => recorded(1, PAYMENT_ID, SANDBOX_APP, 'captured 25.00 USD', '639010134724410000'),
     'http'   => [['GET', PAYMENT_ID, 200, paymentJson($refunded)]],
 ]);
 check('a newer one is taken, and its revision kept with the binding', stateOf($state, ORDER_A) === 3
-    && revisionOfA($state) === '639010134724420000' && recordOfA($state)[2] === 'captured, refunded 25.00 USD' && clean($state));
+    && revisionOfA($state) === '639010134724420000' && recordOfA($state)[2] === 'captured 25.00 USD, refunded 25.00 USD' && clean($state));
 
 $state = buyerPage(pageQuery(), ['orders' => recorded(4, '06ABQ3Z1M8K2XRWE'), 'http' => array_merge(paymentAnswers(),
     [['GET', '/payments/06ABQ3Z1M8K2XRWE', 200, paymentJson(['paymentId' => '06ABQ3Z1M8K2XRWE'] + OPEN)]])]);
 check('the buyer\'s return reads the payment bound to the order, by its id, never the reference\'s list: the order shown'
-    . ' as it is', stateOf($state, ORDER_A) === 4 && $state['orderWrites'] === [] && !asked($state, 'GET', 'referenceId=')
+    . ' as it is, the revision read kept with the binding', stateOf($state, ORDER_A) === 4
+    && $state['orderWrites'] === [['order_id' => ORDER_A, 'order_state_id' => 4]] && revisionOfA($state) === '639010134724410000'
+    && $state['history'] === [] && !asked($state, 'GET', 'referenceId=')
     && asked($state, 'GET', '/v2/apps/' . SANDBOX_APP . '/payments/06ABQ3Z1M8K2XRWE')
     && str_contains((string) (layout($state, 'postpayment')['confirmation_card'] ?? ''), 'RESULT_PENDING_TITLE') && clean($state));
 $state = buyerPage(pageQuery(), ['orders' => recorded(4, PAYMENT_ID, LIVE_APP), 'http' => paymentAnswers([], LIVE_APP)]);
@@ -1024,9 +1052,11 @@ check('an open payment, the order cancelled by its buyer before the lock: never 
 // ---------------------------------------------------------------------------------------------------------------------
 section('What a payment\'s state does to its order');
 
-$part   = ['refundedAmount' => ['value' => '5.00', 'currency' => 'USD'], 'readyForFulfillment' => false];
+$part   = ['refundedAmount' => ['value' => '3.75', 'currency' => 'USD'], 'readyForFulfillment' => false];
 $open   = ['dispute' => ['status' => 'open', 'reason' => 'fraudulent'], 'readyForFulfillment' => false];
 $held   = ['review' => ['status' => 'held', 'reasons' => ['velocity']], 'readyForFulfillment' => false];
+$whole  = ['refundedAmount' => ['value' => '25.00', 'currency' => 'USD'], 'readyForFulfillment' => false];
+$lost   = ['dispute' => ['status' => 'lost', 'reason' => null], 'readyForFulfillment' => false];
 $cases  = [
     'captured and ready to fulfil'                    => [[], 4, 1, 'changed'],
     'captured, from New'                              => [[], 5, 1, 'changed'],
@@ -1035,10 +1065,16 @@ $cases  = [
     'captured, the order shipped already'             => [[], 7, 7, 'skipped'],
     'captured, less than the order\'s total'          => [['capturedAmount' => ['value' => '20.00', 'currency' => 'USD']], 4, 4, 'skipped'],
     'captured, in another currency'                   => [['capturedAmount' => ['value' => '25.00', 'currency' => 'EUR']], 4, 4, 'skipped'],
-    'captured, refunded in whole'                     => [['refundedAmount' => ['value' => '25.00', 'currency' => 'USD'], 'readyForFulfillment' => false], 1, 3, 'changed'],
-    'captured, refunded in whole, the order shipped'  => [['refundedAmount' => ['value' => '25.00', 'currency' => 'USD'], 'readyForFulfillment' => false], 7, 3, 'changed'],
+    'captured, refunded in whole'                     => [$whole, 1, 3, 'changed', true],
+    'captured, refunded in whole, the order shipped'  => [$whole, 7, 3, 'changed', true],
+    'captured, refunded in whole, a confirmed order bound to no payment: never paid by the plugin, a note' => [$whole, 1, 1, 'noted'],
+    'captured, refunded in whole, the order new: never paid, cancelled' => [$whole, 5, 6, 'changed'],
+    'captured, refunded in whole, the order pending: never paid, cancelled' => [$whole, 4, 6, 'changed', true],
+    'captured, refunded in whole, the order cancelled already: never failed, a note' => [$whole, 6, 6, 'noted', true],
+    'captured, refunded in whole, the order cancelled by its buyer, not bound: a note' => [$whole, 6, 6, 'noted'],
+    'captured, refunded in whole, the order failed already: a note' => [$whole, 3, 3, 'noted', true],
     'captured, a part refunded'                       => [$part, 7, 7, 'noted', true],
-    'captured, a part refunded, the order not bound'  => [$part, 7, 7, 'skipped'],
+    'captured, a part refunded, the order not bound'  => [$part, 7, 7, 'noted'],
     'captured, a dispute open'                        => [$open, 1, 1, 'noted', true],
     'captured, no captured amount told'               => [['capturedAmount' => null], 4, 4, 'skipped'],
     'captured, a captured amount that is no money'    => [['capturedAmount' => '25.00'], 4, 4, 'skipped'],
@@ -1046,12 +1082,19 @@ $cases  = [
         => [['refundedAmount' => ['value' => '25.00', 'currency' => 'EUR'], 'readyForFulfillment' => false], 1, 1, 'noted', true],
     'captured, refunded, no captured amount told: a note, not a refund'
         => [['refundedAmount' => ['value' => '25.00', 'currency' => 'USD'], 'capturedAmount' => null, 'readyForFulfillment' => false], 1, 1, 'noted', true],
-    'captured, a dispute lost'                        => [['dispute' => ['status' => 'lost', 'reason' => null], 'readyForFulfillment' => false], 1, 3, 'changed'],
+    'captured, a dispute lost'                        => [$lost, 1, 3, 'changed', true],
+    'captured, a dispute lost, the order pending: never paid, cancelled' => [$lost, 4, 6, 'changed', true],
+    'captured, a dispute lost, the order cancelled already: a note' => [$lost, 6, 6, 'noted', true],
     'captured, a dispute won, ready'                  => [['dispute' => ['status' => 'won', 'reason' => null]], 4, 1, 'changed'],
-    'captured, held for review'                       => [$held, 4, 4, 'skipped'],
-    'captured, held for review, the order confirmed'  => [$held, 1, 1, 'skipped'],
-    'captured, a refund on its way'                   => [['pendingOperation' => 'refund', 'readyForFulfillment' => false], 1, 1, 'skipped'],
-    'captured, an outcome not known yet'              => [['lastOperationResult' => 'unknown', 'readyForFulfillment' => false], 4, 4, 'skipped'],
+    'captured, held for review, the order bound'      => [$held, 4, 4, 'noted', true],
+    'captured, held for review, not bound'            => [$held, 4, 4, 'noted'],
+    'captured, held for review, the order confirmed'  => [$held, 1, 1, 'noted'],
+    'captured, a refund on its way, the order bound'  => [['pendingOperation' => 'refund', 'readyForFulfillment' => false], 1, 1, 'noted', true],
+    'captured, a refund on its way, not bound'        => [['pendingOperation' => 'refund', 'readyForFulfillment' => false], 1, 1, 'noted'],
+    'captured, an outcome not known yet, the order bound' => [['lastOperationResult' => 'unknown', 'readyForFulfillment' => false], 4, 4, 'noted', true],
+    'captured, an outcome not known yet, not bound'   => [['lastOperationResult' => 'unknown', 'readyForFulfillment' => false], 4, 4, 'noted'],
+    'authorized, held for review, the order pending'  => [['status' => 'authorized', 'review' => ['status' => 'held', 'reasons' => ['velocity']]] + OPEN, 4, 4, 'noted', true],
+    'authorized, held for review, the order new'      => [['status' => 'authorized', 'review' => ['status' => 'held', 'reasons' => ['velocity']]] + OPEN, 5, 4, 'changed', true],
     'failed, the order pending'                       => [['status' => 'failed', 'failureReason' => 'Declined'] + OPEN, 4, 3, 'changed'],
     'canceled, the order new: the cancelled status'   => [['status' => 'canceled'] + OPEN, 5, 6, 'changed'],
     'expired, the order pending'                      => [['status' => 'expired'] + OPEN, 4, 3, 'changed'],
@@ -1079,21 +1122,235 @@ foreach ($cases as $what => $case) {
         && ($result === 'skipped' ? $state['orderWrites'] === [] : recordOfA($state)[0] === PAYMENT_ID) && clean($state));
 }
 
-$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(7), 'http' => [['GET', PAYMENT_ID, 200, paymentJson($part)]]]);
-check('the note of a part refunded tells it, and its state is kept on the order with it', ($state['history'][0]['comment'] ?? '')
-    === 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_HISTORY_COMMENT(Webhook process, captured, refunded 5.00 USD, paymentId=' . PAYMENT_ID . ')'
-    && ($state['history'][0]['order_state_id'] ?? 0) === 7 && recordOfA($state)[2] === 'captured, refunded 5.00 USD' && locked($state));
+$noted = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(7), 'http' => [['GET', PAYMENT_ID, 200, paymentJson($part)]]]);
+check('the note of a part refunded tells it beside what was captured, and its state is kept on the order with it',
+    ($noted['history'][0]['comment'] ?? '') === 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_HISTORY_COMMENT(Webhook process, captured 25.00 USD,'
+    . ' refunded 3.75 USD, paymentId=' . PAYMENT_ID . ')' && ($noted['history'][0]['order_state_id'] ?? 0) === 7
+    && recordOfA($noted)[2] === 'captured 25.00 USD, refunded 3.75 USD' && locked($noted));
 $state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(7), 'historyFails' => true,
     'http' => [['GET', PAYMENT_ID, 200, paymentJson($part)]]]);
 check('a note that cannot be written leaves its state off the order too, so the next event notes it', $state['status'] === 500
     && recordOfA($state)[2] === 'created' && $state['orderWrites'] === [] && clean($state));
-$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(7, PAYMENT_ID, SANDBOX_APP, 'captured, refunded 5.00 USD'),
-    'http' => [['GET', PAYMENT_ID, 200, paymentJson($part)]]]);
-check('the same event again notes nothing more', $state['history'] === [] && (json_decode($state['output'], true)['result'] ?? '') === 'skipped');
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $noted['orders'], 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson($part)]]]);
+check('the same event again notes nothing more, and writes nothing', $state['history'] === [] && $state['orderWrites'] === []
+    && (json_decode($state['output'], true)['result'] ?? '') === 'skipped' && clean($state));
 $state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => orders(4), 'http' => [['GET', PAYMENT_ID, 200,
     paymentJson(['capturedAmount' => ['value' => '20.00', 'currency' => 'USD']])]]]);
 check('a payment that holds less than the order\'s total: the log says why the order is not confirmed', count(logsWith($state,
     'the payment holds less than the order\'s total, or another currency')) === 1);
+
+// The store's first read of a payment that shows several steps at once: the pay action left the order pending, bound to
+// its payment, and the payment's first event reads it captured and then refunded, disputed or held. It is never confirmed:
+// one whose money went back is cancelled (it was never paid), one the merchant must look at stays pending; the history names
+// what was captured, refunded or disputed, with the dispute's reason, or why the payment is held, once.
+const NEWER_REVISION = '639010134724430000';
+
+$firstReads = [
+    'captured and refunded in whole'
+        => [$whole, 6, 'changed', 'captured 25.00 USD, refunded 25.00 USD'],
+    'captured, its dispute lost'
+        => [['dispute' => ['status' => 'lost', 'reason' => 'fraudulent'], 'readyForFulfillment' => false], 6, 'changed',
+            'captured 25.00 USD, dispute lost, reason fraudulent'],
+    'captured, a part refunded'                     => [$part, 4, 'noted', 'captured 25.00 USD, refunded 3.75 USD'],
+    'captured, a dispute open'                      => [$open, 4, 'noted', 'captured 25.00 USD, dispute open, reason fraudulent'],
+    'captured, a part refunded and a dispute open'
+        => [$part + $open, 4, 'noted', 'captured 25.00 USD, refunded 3.75 USD, dispute open, reason fraudulent'],
+    'captured, held for review'                     => [$held, 4, 'noted', 'captured 25.00 USD, held for review'],
+    'captured, a refund on its way'
+        => [['pendingOperation' => 'refund', 'readyForFulfillment' => false], 4, 'noted', 'captured 25.00 USD, refund on its way'],
+    'captured, an outcome not known yet'
+        => [['lastOperationResult' => 'unknown', 'readyForFulfillment' => false], 4, 'noted', 'captured 25.00 USD, outcome unknown'],
+    'captured, held back for a reason it does not tell'
+        => [['readyForFulfillment' => false], 4, 'noted', 'captured 25.00 USD, not ready to fulfil'],
+    'captured, a refund of nothing: no refund, held back'
+        => [['refundedAmount' => ['value' => '0.00', 'currency' => 'USD'], 'readyForFulfillment' => false], 4, 'noted',
+            'captured 25.00 USD, not ready to fulfil'],
+    'authorized, held for review'
+        => [['status' => 'authorized', 'review' => ['status' => 'held', 'reasons' => ['velocity']]] + OPEN, 4, 'noted',
+            'authorized, held for review'],
+];
+
+foreach ($firstReads as $what => [$changes, $to, $result, $summary]) {
+    $state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(4),
+        'http' => [['GET', PAYMENT_ID, 200, paymentJson($changes)]]]);
+    check("a first read, $what: the pending order goes to $to, never confirmed, its history naming \"$summary\"",
+        $state['status'] === 200 && stateOf($state, ORDER_A) === $to && (json_decode($state['output'], true)['result'] ?? null) === $result
+        && $state['history'] === [['order_id' => ORDER_A, 'comment' => 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_HISTORY_COMMENT(Webhook process, '
+            . $summary . ', paymentId=' . PAYMENT_ID . ')', 'order_state_id' => $to]]
+        && recordOfA($state) === [PAYMENT_ID, SANDBOX_APP, $summary] && revisionOfA($state) === '639010134724410000'
+        && locked($state) && clean($state));
+
+    // The same, read at a newer revision: nothing more changed or told, and the newer revision kept with the binding.
+    $state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $state['orders'],
+        'http' => [['GET', PAYMENT_ID, 200, paymentJson(['revision' => NEWER_REVISION] + $changes)]]]);
+    check("... and read again, newer: nothing more changed or noted, its revision kept", $state['status'] === 200
+        && stateOf($state, ORDER_A) === $to && $state['history'] === [] && (json_decode($state['output'], true)['result'] ?? null) === 'skipped'
+        && revisionOfA($state) === NEWER_REVISION && recordOfA($state)[2] === $summary && clean($state));
+}
+
+// Every read of the order's payment keeps the newest revision the order has seen, those that change and tell nothing too: a
+// read older than it, coming after it, is passed over.
+$noted  = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(4), 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson($part)]]]);
+$newer  = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $noted['orders'], 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['revision' => NEWER_REVISION] + $part)]]]);
+$state  = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $newer['orders'], 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['revision' => '639010134724420000'])]]]);
+check('a capture read before the refund, coming after a newer read that told nothing new, is passed over: never confirmed',
+    stateOf($state, ORDER_A) === 4 && $state['history'] === [] && $state['orderWrites'] === []
+    && count(logsWith($state, 'older than the order took')) === 1 && revisionOfA($state) === NEWER_REVISION && clean($state));
+
+// A line is told again only where what it shows changed: never a line like the one before it.
+$first = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(4), 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson($held)]]]);
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $first['orders'], 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['revision' => NEWER_REVISION, 'review' => ['status' => 'held', 'reasons' => ['another rule']],
+    'lastOperationResult' => 'failed'] + $held)]]]);
+check('a newer read that changes only what the line does not show (the review\'s reasons, a failed last operation) writes no'
+    . ' line like the one before, and keeps its revision', count($first['history']) === 1 && $state['history'] === []
+    && (json_decode($state['output'], true)['result'] ?? null) === 'skipped' && revisionOfA($state) === NEWER_REVISION && clean($state));
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $first['orders'], 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['revision' => NEWER_REVISION, 'pendingOperation' => 'refund'] + $held)]]]);
+check('one that changes what it shows is told', count($state['history']) === 1
+    && recordOfA($state)[2] === 'captured 25.00 USD, held for review, refund on its way' && clean($state));
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(4), 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['pendingOperation' => str_repeat('a', 240), 'lastOperationResult' => 'unknown', 'readyForFulfillment' => false])]]]);
+check('the line is never cut: each value told within its length, so what is told last shows', recordOfA($state)[2]
+    === 'captured 25.00 USD, aaaaaaaaaa on its way, outcome unknown' && clean($state));
+
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(4), 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['dispute' => ['status' => 'open', 'reason' => str_repeat('r', 150)], 'readyForFulfillment' => false])]]]);
+check('a dispute\'s reason is told at 100 characters at most', recordOfA($state)[2] === 'captured 25.00 USD, dispute open, reason '
+    . str_repeat('r', 100) && clean($state));
+
+// An order is confirmed for its payment once: a person may put it back to pending, and no read confirms it again (its success's
+// mails, stock and downloads run once); a refund in whole or a lost dispute then fails it as a paid order.
+$confirmed = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(4), 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson()]]]);
+$reset     = $confirmed['orders'];
+$reset[ORDER_A]['order_state_id'] = 4;
+$state     = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $reset, 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['revision' => NEWER_REVISION])]]]);
+check('an order confirmed for its payment, which a person put back to pending: the same capture read again, newer, never'
+    . ' confirms it again, and its revision is kept', stateOf($confirmed, ORDER_A) === 1 && stateOf($state, ORDER_A) === 4
+    && $state['history'] === [] && $state['orderWrites'] === [['order_id' => ORDER_A, 'order_state_id' => 4]]
+    && revisionOfA($state) === NEWER_REVISION && count(logsWith($state, 'is never confirmed again')) === 1 && clean($state));
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $reset, 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['revision' => NEWER_REVISION] + $whole)]]]);
+check('... and refunded in whole then: failed, as a paid order, never cancelled as one never paid', stateOf($state, ORDER_A) === 3
+    && recordOfA($state)[2] === 'captured 25.00 USD, refunded 25.00 USD' && clean($state));
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $reset, 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['revision' => NEWER_REVISION] + $lost)]]]);
+check('... or its dispute lost: failed too', stateOf($state, ORDER_A) === 3 && clean($state));
+
+$held1 = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(4), 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson($held)]]]);
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $held1['orders'], 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['revision' => NEWER_REVISION])]]]);
+check('a hold released: the first confirmation, as ever', stateOf($state, ORDER_A) === 1 && count($state['history']) === 1 && clean($state));
+
+// A hold that ends without a change of status (the order paid already) clears the key of its line, so a hold that comes back is
+// told again.
+$refunding = ['pendingOperation' => 'refund', 'readyForFulfillment' => false];
+$held1     = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $confirmed['orders'], 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['revision' => '639010134724420000'] + $refunding)]]]);
+$released  = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $held1['orders'], 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['revision' => NEWER_REVISION])]]]);
+$state     = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $released['orders'], 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['revision' => '639010134724440000'] + $refunding)]]]);
+check('a paid order\'s refund on its way, noted, then over with no refund, then on its way again: told again', count($held1['history']) === 1
+    && $released['history'] === [] && stateOf($released, ORDER_A) === 1 && count($state['history']) === 1
+    && recordOfA($state)[2] === 'captured 25.00 USD, refund on its way' && clean($state));
+
+// An order that holds no payment yet takes one, a note's too, only where it was made for the order's total in its currency.
+foreach ([
+    'held for review, made for another amount'    => ['amount' => ['value' => '20.00', 'currency' => 'USD'],
+        'capturedAmount' => ['value' => '20.00', 'currency' => 'USD']] + $held,
+    'held for review, made in another currency'   => ['amount' => ['value' => '25.00', 'currency' => 'EUR'],
+        'capturedAmount' => ['value' => '25.00', 'currency' => 'EUR']] + $held,
+    'refunded in whole, made for another amount'  => ['amount' => ['value' => '20.00', 'currency' => 'USD'],
+        'capturedAmount' => ['value' => '20.00', 'currency' => 'USD'], 'refundedAmount' => ['value' => '20.00', 'currency' => 'USD']] + $whole,
+] as $what => $changes) {
+    $state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => orders(4), 'http' => [['GET', PAYMENT_ID, 200,
+        paymentJson($changes)]]]);
+    check("a payment $what, of an order that holds no payment yet: nothing noted, changed or bound", stateOf($state, ORDER_A) === 4
+        && $state['history'] === [] && $state['orderWrites'] === [] && recordOfA($state) === ['', '', '']
+        && (json_decode($state['output'], true)['result'] ?? null) === 'skipped' && count(logsWith($state, 'was not made for the order')) === 1
+        && clean($state));
+}
+
+// The read under the order's lock is the newest one seen, or no answer: an older one is told again.
+foreach ([
+    'the event\'s'                 => [event(SANDBOX_APP, 'payment.updated', ['paymentId' => PAYMENT_ID, 'revision' => '639010134724420000']),
+        [['GET', PAYMENT_ID, 200, paymentJson(), 1], ['GET', PAYMENT_ID, 200, paymentJson()]]],
+    'the read before the lock\'s' => [$hook, [['GET', PAYMENT_ID, 200, paymentJson(['revision' => '639010134724420000'] + $whole), 1],
+        ['GET', PAYMENT_ID, 200, paymentJson()]]],
+] as $what => [$sent, $answers]) {
+    $state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $sent), $sent, ['orders' => recorded(4), 'http' => $answers]);
+    check("a read under the order's lock older than $what revision: answered 502, so the event comes again; the order not"
+        . ' confirmed, the revision seen kept as the floor of every later read', $state['status'] === 502 && stateOf($state, ORDER_A) === 4
+        && $state['orderWrites'] === [['order_id' => ORDER_A, 'order_state_id' => 4]] && floorOfA($state) === '639010134724420000'
+        && $state['history'] === [] && count(logsWith($state, 'is older than the one seen before it')) === 1 && clean($state));
+}
+
+// A second delivery, of an older revision, while the API still answers it: below the floor the first one kept, never taken.
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $state['orders'], 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson()]]]);
+check('... then a delivery of an older revision, read at that revision twice: below the floor, answered 502, never confirmed',
+    $state['status'] === 502 && stateOf($state, ORDER_A) === 4 && $state['orderWrites'] === [] && $state['history'] === [] && clean($state));
+
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(4), 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(), 1], ['GET', PAYMENT_ID, 404, problem(404, 'notFound', 'Payment was not found.')]]]);
+check('a payment PaymentHood no longer has when it is read under the order\'s lock (404): answered 200, skipped, as at the first'
+    . ' read, nothing changed', $state['status'] === 200 && json_decode($state['output'], true) === ['received' => true, 'result' => 'skipped']
+    && stateOf($state, ORDER_A) === 4 && $state['orderWrites'] === [] && count(logsWith($state, 'HTTP 404 under the order\'s lock')) === 1
+    && clean($state));
+
+// A binding this version makes, a note's too, starts unconfirmed: only a binding made before 1.2.1 has its paid state guessed.
+$custom = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => orders(9), 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson($held)]]]);
+$moved  = $custom['orders'];
+$moved[ORDER_A]['order_state_id'] = 4;
+$state  = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $moved, 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['revision' => NEWER_REVISION])]]]);
+check('an order in a status of the shop\'s own, bound to no payment, whose held payment is noted and bound, then moved to pending:'
+    . ' the hold released confirms it, once', (json_decode($custom['output'], true)['result'] ?? null) === 'noted'
+    && stateOf($custom, ORDER_A) === 9 && stateOf($state, ORDER_A) === 1 && clean($state));
+
+// An order with no usable total is covered by no capture, and takes no payment it holds none of yet.
+foreach (['missing' => null, 'no number' => 'abc', 'zero' => '0.00000', 'below zero' => '-5.00000'] as $what => $total) {
+    $orders                            = recorded(4);
+    $orders[ORDER_A]['order_total']    = $total;
+    $state                             = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $orders]);
+    check("an order whose total is $what: no capture confirms it, and the log says why", stateOf($state, ORDER_A) === 4
+        && count(logsWith($state, 'The order\'s total is missing, no number or not above zero')) === 1 && clean($state));
+    $orders                            = orders(4);
+    $orders[ORDER_A]['order_total']    = $total;
+    $state                             = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $orders,
+        'http' => [['GET', PAYMENT_ID, 200, paymentJson($held)]]]);
+    check("... nor is a held payment noted on it, or bound, where it holds none yet", $state['history'] === [] && $state['orderWrites'] === []
+        && recordOfA($state) === ['', '', ''] && clean($state));
+}
+
+// An ordinary confirmation, then its event again: nothing written the second time.
+$confirmed = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(4)]);
+$state     = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $confirmed['orders']]);
+check('a confirmation\'s event again saves nothing of the order', stateOf($confirmed, ORDER_A) === 1 && $state['orderWrites'] === []
+    && $state['history'] === [] && clean($state));
+
+// An amount is never cut: what gives way to keep the line within 255 bytes is the dispute's reason.
+$long  = str_repeat('9', 67) . '.99';
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(4), 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['capturedAmount' => ['value' => $long, 'currency' => 'USD'], 'dispute' => ['status' => 'open', 'reason' => str_repeat('r', 150)],
+    'pendingOperation' => 'refund', 'lastOperationResult' => 'unknown', 'readyForFulfillment' => false] + $held)]]]);
+check('a long amount is told whole, the dispute\'s reason cut to keep the line within 255 bytes', recordOfA($state)[2]
+    === 'captured ' . $long . ' USD, dispute open, reason ' . str_repeat('r', 96) . ', held for review, refund on its way, outcome unknown'
+    && strlen(recordOfA($state)[2]) === 255 && clean($state));
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => recorded(4), 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson(['capturedAmount' => ['value' => '1234567890123.45', 'currency' => 'USD']] + $held)]]]);
+check('... and an amount of 16 characters is never cut at 15', recordOfA($state)[2] === 'captured 1234567890123.45 USD, held for review'
+    && clean($state));
 
 $returnCases = [
     'captured'       => [[], 4, 1],
@@ -1105,12 +1362,20 @@ $returnCases = [
 ];
 
 foreach ($returnCases as $what => [$changes, $from, $to]) {
-    $state = buyerPage(pageQuery(), ['orders' => orders($from), 'http' => paymentAnswers($changes)]);
-    check("the buyer's return, a payment $what: the order goes from $from to $to (only a payment's end is applied there)",
-        $state['ended'] === 'returned' && stateOf($state, ORDER_A) === $to && clean($state));
+    $state = buyerPage(pageQuery(), ['orders' => recorded($from), 'http' => paymentAnswers($changes)]);
+    check("the buyer's return, a payment $what, the order bound to it: the order goes from $from to $to (only a payment's end is"
+        . ' applied there)', $state['ended'] === 'returned' && stateOf($state, ORDER_A) === $to && clean($state));
 }
 
-check('a part refunded is not noted by the return, so the event notes it', $state['history'] === [] && recordOfA($state)[2] === '');
+check('a part refunded is noted by the return as an event notes it, its revision kept with the binding', count($state['history']) === 1
+    && recordOfA($state)[2] === 'captured 25.00 USD, refunded 3.75 USD' && revisionOfA($state) === '639010134724410000');
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $state['orders'], 'http' => [['GET', PAYMENT_ID, 200,
+    paymentJson($part)]]]);
+check('so the event of that revision notes nothing more', $state['history'] === [] && stateOf($state, ORDER_A) === 1 && clean($state));
+$state = buyerPage(pageQuery(), ['orders' => recorded(4), 'http' => paymentAnswers($held)]);
+check('the return that sees a hold first notes it: the history keeps what the shop saw, released before an event comes or not',
+    count($state['history']) === 1 && recordOfA($state)[2] === 'captured 25.00 USD, held for review' && stateOf($state, ORDER_A) === 4
+    && clean($state));
 
 $state = buyerPage(pageQuery(), ['orders' => orders(4), 'http' => paymentAnswers(OPEN)]);
 $card  = (string) (layout($state, 'postpayment')['confirmation_card'] ?? '');
@@ -1439,6 +1704,8 @@ check('the order is pending from then on, its payment bound to it, under its row
     . ' tells it', stateOf($state, ORDER_A) === 4 && recordOfA($state) === [PAYMENT_ID, SANDBOX_APP, 'created'] && locked($state)
     && ($state['history'][0]['comment'] ?? '') === 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_HISTORY_COMMENT(PaymentInitiated, created,'
         . ' paymentId=' . PAYMENT_ID . ')');
+check('the binding says the order is not confirmed for its payment yet', (json_decode((string) ($state['orders'][ORDER_A]['transaction_details']
+    ?? ''), true)['paymenthood']['paid'] ?? null) === false);
 check('the address PaymentHood sends the buyer back to is the result page, with the order\'s proof', queryOf($return) === pageQuery()
     && str_starts_with($return, World::BASE . 'index.php?'));
 

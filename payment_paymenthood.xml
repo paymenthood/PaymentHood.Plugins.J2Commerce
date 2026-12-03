@@ -5,9 +5,9 @@
     <copyright>(C) 2024-2026 OmegaHood LLC</copyright>
     <authorEmail>support@paymenthood.com</authorEmail>
     <authorUrl>https://www.paymenthood.com</authorUrl>
-    <creationDate>2026-12-02</creationDate>
+    <creationDate>2026-12-03</creationDate>
     <license>GNU General Public License version 2 or later; see LICENSE.txt</license>
-    <version>1.2.0</version>
+    <version>1.2.1</version>
     <description>PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_XML_DESCRIPTION</description>
 
     <namespace path="src">J2Commerce\Plugin\J2Commerce\PaymentPaymenthood</namespace>
@@ -103,8 +103,10 @@
                        description="PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_STATUS_CANCELLED_DESC"
                        default="6" />
 
-                <!-- Refunds and disputes map to the Failed status above:
-                     J2Commerce ships no native Refunded/Disputed order status. -->
+                <!-- A refund in full and a lost dispute map to the Cancelled status above for an order never paid that
+                     still waits for its payment, and to the Failed status for one PaymentHood confirmed (J2Commerce
+                     ships no native Refunded/Disputed order status); a part refunded, an open dispute or a hold is a
+                     note in the order's history, its status as it is. -->
 
                 <field name="geozone_id"
                        type="J2storegeozones"

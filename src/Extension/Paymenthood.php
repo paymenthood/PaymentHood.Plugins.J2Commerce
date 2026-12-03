@@ -665,9 +665,9 @@ JS);
         }
 
         $applied = $this->applyPayment($orderId, (string) $found['payment']['paymentId'], $found['mode'], $trigger,
-            $terminalOnly);
+            $terminalOnly, self::revisionOf($found['payment']));
 
-        if ($applied['result'] === 'other') {
+        if ($applied['result'] === 'other' || $applied['result'] === 'gone') {
             return ['outcome' => ApiClient::UNKNOWN, 'payment' => null];
         }
 
@@ -797,9 +797,11 @@ JS);
         // One captured or authorized is never cancelled here: it is applied instead (one taken in full confirms the
         // order), and the result page shows it.
         if (in_array($status, ['captured', 'authorized'], true)) {
-            $applied = $this->applyPayment($orderId, (string) $payment['paymentId'], $found['mode'], 'Cancel', false);
+            $applied = $this->applyPayment($orderId, (string) $payment['paymentId'], $found['mode'], 'Cancel', false,
+                self::revisionOf($payment));
 
-            return $this->renderResult($order, $applied['result'] === 'other' ? null : ($applied['payment'] ?? $payment));
+            return $this->renderResult($order, in_array($applied['result'], ['other', 'gone'], true) ? null
+                : ($applied['payment'] ?? $payment));
         }
 
         if (!in_array($status, ['created', 'pending', 'failed', 'canceled', 'expired'], true)) {
@@ -875,8 +877,10 @@ JS);
      * The live app's events act whichever mode the shop is in, so a switch of the mode strands no payment; the sandbox
      * app's only while the shop is in sandbox mode, so a test payment never settles an order of a live shop.
      *
-     * The answer is 2xx only for an event taken (PaymentHood sends any other again), 4xx for one that can never be, 5xx
-     * for one that may be later. The log says why, never with a token, a secret, a header's value or the body.
+     * The answer is 2xx for an event taken, and for one the shop will never act on (a payment it does not have, an order
+     * that is not there), logged as skipped: PaymentHood sends any other again, a live shop's for 10 days. 4xx is for one
+     * refused (no token of the shop's, no valid signature, no event), 5xx for one that may be taken later. The log says
+     * why, never with a token, a secret, a header's value or the body.
      */
     private function handleWebhook(): void
     {
@@ -985,17 +989,25 @@ JS);
 
         // Never the event for the payment's state: the payment as PaymentHood holds it, read with the same app's key, for
         // the order its reference names (and read again under that order's lock, by applyPayment). One it does not have
-        // can never be taken; an answer that is not that payment, names no reference, or has a status this version does
-        // not know, may be later.
+        // can never be taken: answered 200, skipped, as any other answer is only sent again (for 10 days, mailed to the
+        // owners). An answer that is not that payment, names no reference, or has a status this version does not know, may
+        // be later.
         $read    = $this->api($mode)->getPayment($paymentId);
         $payment = $read['payment'];
         $orderId = is_string($payment['referenceId'] ?? null) ? $payment['referenceId'] : '';
 
+        if ($payment === null && $read['status'] === 404) {
+            http_response_code(200);
+            $this->log('Webhook skipped - the payment the event names is none of the ' . $mode . ' app\'s shop (HTTP 404).'
+                . ' paymentId=' . $paymentId, Log::WARNING);
+            echo json_encode(['received' => true, 'result' => 'skipped']);
+            return;
+        }
+
         if ($payment === null || $orderId === '') {
-            http_response_code($read['status'] === 404 ? 404 : 502);
+            http_response_code(502);
             $this->log('Webhook not taken - the payment could not be read (HTTP ' . $read['status']
-                . ($payment !== null ? ', no reference' : '') . '). paymentId=' . $paymentId,
-                $read['status'] === 404 ? Log::WARNING : Log::ERROR);
+                . ($payment !== null ? ', no reference' : '') . '). paymentId=' . $paymentId, Log::ERROR);
             return;
         }
 
@@ -1006,12 +1018,22 @@ JS);
             return;
         }
 
-        $result = $this->applyPayment($orderId, $paymentId, $mode, 'Webhook process', false)['result'];
+        // The newest revision seen of the payment, the event's or this read's: the read under the order's lock must be no
+        // older, or the event comes again.
+        $eventRevision = self::revisionOf(['revision' => $data['revision'] ?? null]);
+        $readRevision  = self::revisionOf($payment);
+        $seen          = self::isOlderRevision($readRevision, $eventRevision) || $readRevision === '' ? $eventRevision : $readRevision;
 
-        if ($result === 'missing') {
-            http_response_code(404);
-            $this->log('Webhook rejected - the payment\'s reference names no order. paymentId=' . $paymentId
-                . ' orderId=' . self::loggedOrderId($orderId), Log::WARNING);
+        $result = $this->applyPayment($orderId, $paymentId, $mode, 'Webhook process', false, $seen)['result'];
+
+        // An order that is not there (deleted since, or never this shop's), or a payment PaymentHood no longer has, is never
+        // to be taken: 200, skipped.
+        if ($result === 'missing' || $result === 'gone') {
+            http_response_code(200);
+            $this->log('Webhook skipped - ' . ($result === 'missing' ? 'the payment\'s reference names no order'
+                : 'PaymentHood no longer has the payment') . '. paymentId=' . $paymentId . ' orderId=' . self::loggedOrderId($orderId),
+                Log::WARNING);
+            echo json_encode(['received' => true, 'result' => 'skipped']);
             return;
         }
 
@@ -2170,9 +2192,10 @@ JS;
     /**
      * A payment of the merchant API v2 in the words its order is changed by (applyPayment), the spec's mapping put onto
      * J2Commerce's statuses: 'paid' captured and ready to fulfil; 'refunded' refunded in whole; 'lost' its dispute lost;
-     * 'noted' a part refunded or a dispute open, which the order's history notes; 'held' captured but held back otherwise
-     * (a review, a refund on its way, an outcome not known yet), which changes nothing; 'failed', 'canceled' or 'expired',
-     * ended unpaid; 'pending', not paid yet; and 'unknown' for a status this version does not know, which does nothing.
+     * 'noted' a part refunded or a dispute open, and 'held' captured but held back otherwise (a review, a refund on its
+     * way, an outcome not known yet), which change no status and which the order's history notes; 'failed', 'canceled' or
+     * 'expired', ended unpaid; 'pending', not paid yet; and 'unknown' for a status this version does not know, which does
+     * nothing.
      *
      * A refund is told whole only against the captured amount, in its currency: never against the payment's amount.
      */
@@ -2204,34 +2227,105 @@ JS;
         };
     }
 
-    /** A payment's state in a line: kept on the order (transaction_status) and written in its history. */
+    /**
+     * A payment's state in a line: kept on the order (transaction_status) and written in its history. It names what was
+     * captured, refunded and disputed (with the dispute's reason) and what holds the payment back, so a read that shows
+     * several of them at once is told whole. Each value is PaymentHood's words alone; an amount is never cut, and the
+     * dispute's reason, then the operation's name, give way to keep the line within 255 bytes, so the line is not cut and
+     * is its own key (noteKeyOf()): what it shows is what is told again.
+     */
     private static function summaryOf(array $payment): string
     {
-        $parts = [is_string($payment['status'] ?? null) ? $payment['status'] : 'unknown'];
+        $status = self::told($payment['status'] ?? null, 10);
+        $status = $status !== '' ? $status : 'unknown';
 
-        if (is_array($payment['refundedAmount'] ?? null)) {
-            $parts[] = 'refunded ' . ($payment['refundedAmount']['value'] ?? '') . ' ' . ($payment['refundedAmount']['currency'] ?? '');
+        // A refund of nothing is no refund.
+        $refunded = (ApiClient::cents($payment['refundedAmount'] ?? null) ?? 0) > 0;
+
+        // A capture held back for none of the reasons below is said to be, so the line never reads as paid.
+        $named = $refunded || in_array($payment['dispute']['status'] ?? null, ['open', 'lost'], true)
+            || ($payment['review']['status'] ?? null) === 'held' || is_string($payment['pendingOperation'] ?? null)
+            || ($payment['lastOperationResult'] ?? null) === 'unknown';
+
+        $line = static function (string $reason, string $operation) use ($payment, $status, $refunded, $named): string {
+            // A monetary value is never cut.
+            $money = static fn (array $money): string => self::told($money['value'] ?? null, 255) . ' ' . self::told($money['currency'] ?? null, 255);
+            $parts = [$status];
+
+            // What was captured goes with its status ("captured 25.00 USD"), so a refund or a dispute is told beside it.
+            if (is_array($payment['capturedAmount'] ?? null)) {
+                $captured = $money($payment['capturedAmount']);
+                $parts[0] = $status === 'captured' ? $status . ' ' . $captured : $status . ', captured ' . $captured;
+            }
+
+            if ($refunded) {
+                $parts[] = 'refunded ' . $money($payment['refundedAmount']);
+            }
+
+            if (is_array($payment['dispute'] ?? null)) {
+                $parts[] = 'dispute ' . self::told($payment['dispute']['status'] ?? null, 6) . ($reason !== '' ? ', reason ' . $reason : '');
+            }
+
+            if (is_array($payment['review'] ?? null) && ($payment['review']['status'] ?? null) === 'held') {
+                $parts[] = 'held for review';
+            }
+
+            if (is_string($payment['pendingOperation'] ?? null)) {
+                $parts[] = ($operation !== '' ? $operation . ' ' : '') . 'on its way';
+            }
+
+            if (($payment['lastOperationResult'] ?? null) === 'unknown') {
+                $parts[] = 'outcome unknown';
+            }
+
+            if ($status === 'captured' && ($payment['readyForFulfillment'] ?? false) !== true && !$named) {
+                $parts[] = 'not ready to fulfil';
+            }
+
+            return implode(', ', $parts);
+        };
+
+        // Within 255 bytes: what gives way is the dispute's reason, then the operation's name, never an amount.
+        $reason    = is_array($payment['dispute'] ?? null) ? self::told($payment['dispute']['reason'] ?? null, 100) : '';
+        $operation = is_string($payment['pendingOperation'] ?? null) ? self::told($payment['pendingOperation'], 10) : '';
+        $summary   = $line($reason, $operation);
+
+        if (strlen($summary) > 255) {
+            $reason  = rtrim(substr($reason, 0, max(0, strlen($reason) - (strlen($summary) - 255))));
+            $summary = $line($reason, $operation);
         }
 
-        if (is_array($payment['dispute'] ?? null)) {
-            $parts[] = 'dispute ' . ($payment['dispute']['status'] ?? '');
+        if (strlen($summary) > 255) {
+            $operation = rtrim(substr($operation, 0, max(0, strlen($operation) - (strlen($summary) - 255))));
+            $summary   = $line($reason, $operation);
         }
 
-        if (is_array($payment['review'] ?? null) && ($payment['review']['status'] ?? null) === 'held') {
-            $parts[] = 'held for review';
-        }
+        // Only amounts longer than any currency has could still pass 255 bytes: the guard cuts them.
+        return substr($summary, 0, 255);
+    }
 
-        if (is_string($payment['pendingOperation'] ?? null)) {
-            $parts[] = $payment['pendingOperation'] . ' on its way';
-        }
-
-        // PaymentHood's words alone, as the order's history shows them.
-        return substr((string) preg_replace('/[^A-Za-z0-9 .,_-]/', '', implode(', ', $parts)), 0, 255);
+    /** A value PaymentHood tells, as the order's history shows it: its letters, digits, spaces and . , _ - alone, cut. */
+    private static function told(mixed $value, int $length): string
+    {
+        return is_string($value) || is_int($value) || is_float($value)
+            ? trim(substr((string) preg_replace('/[^A-Za-z0-9 .,_-]/', '', (string) $value), 0, $length))
+            : '';
     }
 
     /**
-     * The payment bound to an order: its app, its id, and the revision of it the order last took ('' where none was
-     * told). Null where none is.
+     * The key of a line of the order's history (summaryOf()'s), which the order keeps with the line its history last told
+     * of its payment: a line is written again only where what it shows changed, so two lines alike never follow.
+     */
+    private static function noteKeyOf(string $summary): string
+    {
+        return sha1($summary);
+    }
+
+    /**
+     * The payment bound to an order: its app, its id, the newest revision of it the order has taken ('' where none was
+     * told), the newest one any request saw of it but could not take ('' where none: the floor no read may fall below),
+     * the key of what the order's history last told of it (noteKeyOf(), '' where none), and whether this plugin confirmed
+     * the order for it (null for a binding made before 1.2.1, which tells nothing of it). Null where none is.
      */
     private static function recordOf(object $order): ?array
     {
@@ -2241,19 +2335,32 @@ JS;
         return is_array($record) && is_string($record['appId'] ?? null) && is_string($record['paymentId'] ?? null)
             && $record['appId'] !== '' && $record['paymentId'] !== ''
             ? ['appId' => $record['appId'], 'paymentId' => $record['paymentId'],
-                'revision' => is_string($record['revision'] ?? null) ? $record['revision'] : '']
+                'revision' => is_string($record['revision'] ?? null) ? $record['revision'] : '',
+                'floor'    => is_string($record['floor'] ?? null) ? $record['floor'] : '',
+                'noted'    => is_string($record['noted'] ?? null) ? $record['noted'] : '',
+                'paid'     => is_bool($record['paid'] ?? null) ? $record['paid'] : null]
             : null;
     }
 
     /**
-     * Bind a payment to the order as its own: J2Commerce's transaction id, and the app it was made in, with the revision
-     * of it the order takes now.
+     * Bind a payment to the order as its own: J2Commerce's transaction id, and in the transaction details the app it was
+     * made in, the newest revision of it the order has taken, the newest one seen and not taken, the key of what the
+     * order's history last told of it, and whether this plugin confirmed the order for it.
+     *
+     * @param array{appId: string, paymentId: string, revision: string, floor?: string, noted: string, paid: bool|null} $record
      */
-    private static function recordPayment(object $order, string $appId, string $paymentId, string $revision): void
+    private static function recordPayment(object $order, array $record): void
     {
-        $order->transaction_id      = $paymentId;
-        $order->transaction_details = (string) json_encode(['paymenthood' => ['appId' => $appId, 'paymentId' => $paymentId,
-            'revision' => $revision]]);
+        $order->transaction_id      = $record['paymentId'];
+        $order->transaction_details = (string) json_encode(['paymenthood' => ['appId' => $record['appId'],
+            'paymentId' => $record['paymentId'], 'revision' => $record['revision'], 'floor' => $record['floor'] ?? '',
+            'noted' => $record['noted'], 'paid' => $record['paid'] === true]]);
+    }
+
+    /** The newer of two revisions ('' where neither is told). */
+    private static function newerRevision(string $revision, string $than): string
+    {
+        return self::isOlderRevision($revision, $than) || $revision === '' ? $than : $revision;
     }
 
     /** A payment's revision ('' where it has none of digits): it grows at each change of the payment. */
@@ -2324,7 +2431,8 @@ JS;
             $store = self::recordOf($order) === null;
 
             if ($store) {
-                self::recordPayment($order, $appId, $paymentId, $revision);
+                self::recordPayment($order, ['appId' => $appId, 'paymentId' => $paymentId, 'revision' => $revision, 'floor' => '',
+                    'noted' => '', 'paid' => false]);
             }
 
             if (!$initiated || (int) $order->order_state_id !== self::J2COMMERCE_STATUS_NEW) {
@@ -2347,29 +2455,51 @@ JS;
      *
      * - Only the order's own payment acts on it (mayTake): the one bound to it, or, where none is, this one.
      * - The payment is read again there, by its id from its app, and judged on that read: an older read (an event's, a
-     *   return's) never undoes what a newer one did. A read older than the revision the order last took is passed over.
+     *   return's) never undoes what a newer one did. A read older than the newest revision the order has seen is passed
+     *   over, and every read of the payment bound to the order keeps its revision there, whatever it does. A read older
+     *   than the one the caller saw before the lock ($seen: the event's revision, the read before it) is no answer: it is
+     *   told again ('unknown'). A payment PaymentHood no longer has (404) is 'gone'.
      * - It moves the order only as statusFor allows: a settled order never goes back to pending, a payment that ended
-     *   unpaid ends only an order still waiting for payment, and only a capture of the order's total confirms it.
-     * - A part refunded or a dispute opened changes no status: the history of the order it is bound to notes it, once.
-     * - It is bound to the order only with a change it makes, so a payment the rules turn away is never the order's.
+     *   unpaid ends only an order still waiting for payment, only a capture of the order's total confirms it, and only
+     *   once: the binding keeps whether this plugin confirmed the order for the payment, which no read does again. The
+     *   buyer's return ($terminalOnly) moves the order only for a payment that has ended.
+     * - A read that changes no status but tells what the merchant must look at (a part refunded, a dispute, a hold, a
+     *   review hold of an authorized payment, a refund in whole or a lost dispute of an order its status keeps) is a line
+     *   in the order's history, the buyer's return's too: so an order still waiting for payment stays pending for the
+     *   merchant, its history naming what was captured, refunded or disputed, and why the payment is held. A line is
+     *   written once for what it shows (noteKeyOf()); a read that tells nothing to look at clears that, so a hold that
+     *   comes back is told again.
+     * - It is bound to the order only with a change it makes, a line in its history among them, so a payment the rules
+     *   turn away is never the order's; an order that holds no payment yet takes one only where it was made for the
+     *   order (madeForOrder()).
      *
      * @return array{result: string, payment: array|null} The result: 'changed', 'noted', 'skipped', 'other' (not the
-     *         order's own), 'unknown' (not read again, or of a status this version does not know: nothing done),
-     *         'missing' (no such order) or 'failed' (not written); and the payment as read under the lock.
+     *         order's own), 'unknown' (not read again, read older than one seen before, or of a status this version does not
+     *         know: nothing done), 'gone' (PaymentHood has no such payment), 'missing' (no such order) or 'failed' (not
+     *         written); and the payment as read under the lock.
      */
-    private function applyPayment(string $orderId, string $paymentId, string $mode, string $trigger, bool $terminalOnly): array
+    private function applyPayment(string $orderId, string $paymentId, string $mode, string $trigger, bool $terminalOnly,
+        string $seen = ''): array
     {
         $appId = $this->connection()[$mode . '_app_id'];
         $read  = null;
 
         $result = $this->changeOrder($orderId, function (object $order) use (
-            $orderId, $paymentId, $mode, $appId, $trigger, $terminalOnly, &$read
+            $orderId, $paymentId, $mode, $appId, $trigger, $terminalOnly, $seen, &$read
         ): array {
             if (!$this->mayTake($order, $appId, $paymentId, $trigger)) {
                 return ['result' => 'other'];
             }
 
-            $payment = $this->api($mode)->getPayment($paymentId)['payment'];
+            $fetched = $this->api($mode)->getPayment($paymentId);
+            $payment = $fetched['payment'];
+
+            if ($payment === null && $fetched['status'] === 404) {
+                $this->log($trigger . ' skipped - PaymentHood has no such payment (HTTP 404 under the order\'s lock). orderId='
+                    . self::loggedOrderId($orderId) . ' paymentId=' . $paymentId, Log::WARNING);
+
+                return ['result' => 'gone'];
+            }
 
             if ($payment === null || ($payment['referenceId'] ?? null) !== $orderId) {
                 $this->log($trigger . ' skipped - the payment could not be read again under the order\'s lock. orderId='
@@ -2378,10 +2508,29 @@ JS;
                 return ['result' => 'unknown'];
             }
 
-            $read     = $payment;
-            $record   = self::recordOf($order);
             $revision = self::revisionOf($payment);
-            $state    = self::stateOf($payment);
+
+            // An older read than one seen before, by this request or by one before it that could not take it (the floor the
+            // binding keeps), is never the payment as it is: it is told again, and the floor is kept for every later read.
+            $record = self::recordOf($order);
+            $floor  = self::newerRevision($seen, $record['floor'] ?? '');
+
+            if (self::isOlderRevision($revision, $floor)) {
+                $this->log($trigger . ' not taken - the payment read under the order\'s lock is older than the one seen before'
+                    . ' it (' . $floor . '), so it is told again. orderId=' . self::loggedOrderId($orderId) . ' paymentId='
+                    . $paymentId, Log::WARNING);
+
+                if ($record === null || $record['floor'] === $floor) {
+                    return ['result' => 'unknown'];
+                }
+
+                self::recordPayment($order, ['floor' => $floor] + $record);
+
+                return ['result' => 'unknown', 'store' => true];
+            }
+
+            $read  = $payment;
+            $state = self::stateOf($payment);
 
             if ($record !== null && self::isOlderRevision($revision, $record['revision'])) {
                 $this->log($trigger . ' skipped - a revision of the payment older than the order took. orderId='
@@ -2397,24 +2546,53 @@ JS;
                 return ['result' => 'unknown'];
             }
 
-            if ($terminalOnly && !in_array($state, self::TERMINAL_STATES, true)) {
-                $this->log($trigger . ' skipped - non-terminal state. paymentState=' . $state);
-
-                return ['result' => 'skipped'];
-            }
-
+            // Whether this plugin confirmed the order for this payment: its own mark; a binding made before 1.2.1 has none,
+            // so the order's status tells (confirmed, or a status past it). An order bound to no payment yet was not.
+            $paid    = $record === null ? false : ($record['paid'] ?? $this->isPastConfirmation((int) $order->order_state_id));
+            $newest  = $revision !== '' ? $revision : ($record['revision'] ?? '');
             $summary = self::summaryOf($payment);
-            $status  = $this->statusFor($order, $payment, $state, $trigger);
-            $noted   = $status === null && $state === 'noted' && $record !== null
-                && (string) ($order->transaction_status ?? '') !== $summary;
+            $key     = self::noteKeyOf($summary);
+            $tells   = in_array($state, ['noted', 'held', 'refunded', 'lost'], true) || ($payment['review']['status'] ?? null) === 'held';
+
+            // A read that writes no line still keeps its revision with the binding (no read older than it passes the check
+            // above), where the order is bound to this payment already: a read never binds a payment it writes nothing for.
+            // One that tells nothing to look at clears the key of the last line told, so a hold that comes back is told again.
+            $skip = static function () use ($order, $record, $newest, $paid, $tells): array {
+                $noted = $tells ? ($record['noted'] ?? '') : '';
+
+                if ($record === null || ($record['revision'] === $newest && $record['paid'] === $paid && $record['noted'] === $noted)) {
+                    return ['result' => 'skipped'];
+                }
+
+                self::recordPayment($order, ['revision' => $newest, 'paid' => $paid, 'noted' => $noted] + $record);
+
+                return ['result' => 'skipped', 'store' => true];
+            };
+
+            // The buyer's return moves the order only for a payment that has ended; it writes a line as an event does.
+            $status = $terminalOnly && !in_array($state, self::TERMINAL_STATES, true)
+                ? null
+                : $this->statusFor($order, $payment, $state, $trigger, $paid);
+            $noted  = $status === null && $tells && ($record['noted'] ?? '') !== $key;
 
             if ($status === null && !$noted) {
+                return $skip();
+            }
+
+            if ($record === null && !$this->madeForOrder($order, $payment)) {
+                $this->log($trigger . ' skipped - the payment was not made for the order\'s total in its currency, so the order,'
+                    . ' which holds no payment yet, does not take it. orderId=' . self::loggedOrderId($orderId) . ' paymentId='
+                    . $paymentId, Log::WARNING);
+
                 return ['result' => 'skipped'];
             }
 
-            // Bound now, its rules passed, at the revision it was taken at; and what the order's history last told of its
-            // payment goes with the line that tells it, so the same is never noted twice.
-            self::recordPayment($order, $appId, $paymentId, $revision);
+            // Bound now, its rules passed, at the newest revision the order has seen; the key of a line that tells what the
+            // merchant must look at goes with it, so the same is never told twice (a line that tells nothing to look at keeps
+            // none, so its replay writes nothing); and the order confirmed for the payment is marked so, never to be
+            // confirmed again.
+            self::recordPayment($order, ['appId' => $appId, 'paymentId' => $paymentId, 'revision' => $newest,
+                'floor' => $record['floor'] ?? '', 'noted' => $tells ? $key : '', 'paid' => $paid || ($state === 'paid' && $status !== null)]);
             $order->transaction_status = $summary;
 
             if ($status !== null) {
@@ -2436,13 +2614,16 @@ JS;
      * The status a payment moves the order to, or null where it moves it to none (and why is logged):
      *
      * - paid: the success status, from New, pending, failed or cancelled (a payment taken late), and only where it holds
-     *   the order's total in the order's currency;
-     * - refunded in whole, or its dispute lost: the failed status, from any but that;
+     *   the order's total in the order's currency; and once: an order this plugin confirmed for the payment ($paid) is
+     *   never confirmed again, though a person put it back to pending (its success's mails, stock and downloads run once);
+     * - refunded in whole, or its dispute lost: for an order this plugin confirmed for the payment ($paid), the failed
+     *   status, from pending too; for one never paid that still waits for its payment, the cancelled status (its payment
+     *   did not go through); none for an order cancelled already, or another never paid;
      * - failed or expired: the failed status, canceled: the cancelled one, both only for an order still waiting for payment;
      * - not paid yet: pending, from New alone, so a settled order never goes back to pending;
      * - anything else (noted, held, unknown): none.
      */
-    private function statusFor(object $order, array $payment, string $state, string $trigger): ?int
+    private function statusFor(object $order, array $payment, string $state, string $trigger, bool $paid): ?int
     {
         $current   = (int) $order->order_state_id;
         $success   = (int) $this->params->get('payment_status_success', 1);
@@ -2450,9 +2631,18 @@ JS;
         $failed    = (int) $this->params->get('payment_status_failed', 3);
         $cancelled = (int) $this->params->get('payment_status_cancelled', 6);
 
+        if ($state === 'paid' && $paid) {
+            if ($current !== $success) {
+                $this->log($trigger . ' skipped - the order was confirmed for this payment already, and is never confirmed again.'
+                    . ' orderId=' . $order->order_id);
+            }
+
+            return null;
+        }
+
         [$status, $allowed] = match ($state) {
             'paid'              => [$success, in_array($current, [self::J2COMMERCE_STATUS_NEW, $pending, $failed, $cancelled], true)],
-            'refunded', 'lost'  => [$failed, true],
+            'refunded', 'lost'  => [$paid ? $failed : ($this->isAwaitingPayment($current) ? $cancelled : null), $current !== $cancelled],
             'failed', 'expired' => [$failed, $this->isAwaitingPayment($current)],
             'canceled'          => [$cancelled, $this->isAwaitingPayment($current)],
             'pending'           => [$pending, $current === self::J2COMMERCE_STATUS_NEW],
@@ -2489,9 +2679,51 @@ JS;
         $captured = is_array($payment['capturedAmount'] ?? null) ? $payment['capturedAmount'] : null;
         $currency = strtoupper((string) ($order->currency_code ?? $order->order_currency_code ?? ''));
         $cents    = ApiClient::cents($captured);
+        $total    = $cents !== null ? $this->totalOf($order) : null;
 
-        return $cents !== null && ($captured['currency'] ?? null) === $currency
-            && $cents >= (int) round((float) ($order->order_total ?? 0) * 100);
+        return $total !== null && ($captured['currency'] ?? null) === $currency && $cents >= $total;
+    }
+
+    /**
+     * Whether a payment was made for the order: its amount, in the order's currency, at least the order's total, as a
+     * capture must cover it to confirm the order (coversOrder()). An order that holds no payment yet takes no other.
+     */
+    private function madeForOrder(object $order, array $payment): bool
+    {
+        $amount   = is_array($payment['amount'] ?? null) ? $payment['amount'] : null;
+        $currency = strtoupper((string) ($order->currency_code ?? $order->order_currency_code ?? ''));
+        $cents    = ApiClient::cents($amount);
+        $total    = $cents !== null ? $this->totalOf($order) : null;
+
+        return $total !== null && ($amount['currency'] ?? null) === $currency && $cents >= $total;
+    }
+
+    /**
+     * The order's total in cents, or null (logged) where it is missing, no number or not above zero: no payment covers
+     * such an order, nor is bound to it.
+     */
+    private function totalOf(object $order): ?int
+    {
+        $total = $order->order_total ?? null;
+
+        if (!is_numeric($total) || (float) $total <= 0) {
+            $this->log('The order\'s total is missing, no number or not above zero, so no payment covers it or is bound to it.'
+                . ' orderId=' . self::loggedOrderId((string) ($order->order_id ?? '')), Log::WARNING);
+
+            return null;
+        }
+
+        return (int) round((float) $total * 100);
+    }
+
+    /**
+     * Whether an order's status is the success status or one past it (processed, shipped, delivered): neither New, pending,
+     * failed nor cancelled. What a binding made before 1.2.1 tells of whether the order was paid.
+     */
+    private function isPastConfirmation(int $state): bool
+    {
+        return !in_array($state, [self::J2COMMERCE_STATUS_NEW, (int) $this->params->get('payment_status_pending', 4),
+            (int) $this->params->get('payment_status_failed', 3), (int) $this->params->get('payment_status_cancelled', 6)], true);
     }
 
     /**
