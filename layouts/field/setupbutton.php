@@ -95,8 +95,8 @@ $connectedToHtml = $projectLabel !== ''
     <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;width:20px;height:20px;color:#b45309;margin-top:1px"><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>
     <div>
         <p id="ph-localhost-warn-title">Webhook delivery unavailable</p>
-        <p>Your Joomla site is running on a <strong>localhost / private network URL</strong>. PaymentHood webhook notifications cannot reach a local/private network address. Payment status updates will not be received.</p>
-        <p style="margin-bottom:0">To receive webhooks, deploy your site to a public URL or use a tunnel such as Cloudflare Tunnel or ngrok.</p>
+        <p>Your Joomla site is running on a <strong>localhost / private network URL</strong>. PaymentHood cannot reach a local/private network address, so its events address cannot be registered and the checkout does not offer PaymentHood.</p>
+        <p style="margin-bottom:0">To take payments, deploy your site to a public URL or use a tunnel such as Cloudflare Tunnel or ngrok.</p>
         <a href="https://www.paymenthood.com/docs/test-your-checkout/#local-store" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin-top:6px">
             Learn how to set up a Cloudflare Tunnel &rarr;
         </a>
