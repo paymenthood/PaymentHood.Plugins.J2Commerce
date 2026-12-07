@@ -19,6 +19,7 @@
  * onJ2CommerceProcessWebhook             - PaymentHood's payment events
  * onAjaxPaymenthood                      - connect / disconnect (administrator only), checkout-methods JSON,
  *                                          pay-now redirect, payment events
+ * onAfterRoute                           - the result page of a return J2Commerce turns away (no session, order settled)
  * onBeforeRender                         - inject the small provider-icon strip on the checkout page
  *
  * Payments are PaymentHood's merchant API v2 (src/Service/ApiClient.php), with the keys a connect of this version
@@ -47,6 +48,7 @@ use Joomla\CMS\Language\Language;
 use Joomla\CMS\Language\Text;
 use Joomla\CMS\Log\Log;
 use Joomla\CMS\Plugin\CMSPlugin;
+use Joomla\CMS\Router\Route;
 use Joomla\CMS\Session\Session;
 use Joomla\CMS\Uri\Uri;
 use Joomla\Database\DatabaseAwareTrait;
@@ -130,6 +132,7 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
             'onJ2CommerceProcessWebhook'            => 'onProcessWebhook',
             'onJ2CommerceAfterAdminOrderPayment'     => 'onAfterAdminOrderPayment',
             'onAjaxPaymenthood'                     => 'onAjaxPaymenthood',
+            'onAfterRoute'                          => 'onAfterRoute',
             'onBeforeRender'                        => 'onBeforeRender',
         ];
     }
@@ -356,6 +359,137 @@ final class Paymenthood extends CMSPlugin implements SubscriberInterface
         $result   = $event->getArgument('result', []);
         $result[] = $this->postPayment((object) $data);
         $event->setArgument('result', $result);
+    }
+
+    /**
+     * A buyer's return that J2Commerce turns away before this plugin runs. Without its form token, J2Commerce 6's
+     * checkout.confirmPayment takes a return only for the order its session holds, else for an order of the gateway that
+     * is not settled yet; a settled one it sends to the checkout (CheckoutController::isGatewayReturnFor). So a buyer whose
+     * session ended while paying (a bank's page can take longer than Joomla's 15 minutes), or who came back in another
+     * browser, after a payment event had settled the order, never saw its result page, though the order was paid.
+     *
+     * Joomla routes the request before J2Commerce's controller runs it, and J2Commerce's system plugin imports this group
+     * before that, so such a return is taken here: its result page, kept in the session's slot of that order (two returns
+     * in two tabs keep two pages), then J2Commerce's confirmation page of the order, which the order's token opens without
+     * a session, and which shows the page J2Commerce's own return keeps for it (j2commerce.confirmation_plugin_html): this
+     * hook puts the order's own page there when that page is asked for. J2Commerce's own return does nothing more for a
+     * settled order, its steps for a payment taken having run when it was. A return J2Commerce takes is left to it, as is
+     * any request without the order's proof, and any order in a status not named settled below.
+     */
+    public function onAfterRoute(Event $event): void
+    {
+        $app = Factory::getApplication();
+
+        if (!$app->isClient('site') || $app->getInput()->getCmd('option', '') !== 'com_j2commerce') {
+            return;
+        }
+
+        $input = $app->getInput();
+
+        if ($input->getCmd('view', '') === 'confirmation' && $input->getCmd('task', '') === '') {
+            $this->showKeptResultPage();
+
+            return;
+        }
+
+        $task    = $input->getCmd('task', '');
+        $paction = $input->getString('paction', '');
+
+        // The result page's addresses alone, as the plugin gives them out (buyerPageUrl): the return and the pay action's.
+        if (
+            !is_string($task) || strtolower($task) !== 'checkout.confirmpayment'
+            || $input->getString('orderpayment_type', '') !== $this->_name
+            || $input->getMethod() !== 'GET'
+            || !in_array($paction, ['', 'display'], true)
+        ) {
+            return;
+        }
+
+        // J2Commerce takes a return while its session holds an order of this payment method.
+        $sessionOrder = $app->getUserState('j2commerce.order_id', '');
+
+        if (is_scalar($sessionOrder) && ($this->loadOrder((string) $sessionOrder)->orderpayment_type ?? '') === $this->_name) {
+            return;
+        }
+
+        // The order of the address, for its buyer only. Without its proof the request is J2Commerce's to turn away, or this
+        // plugin's result page's to refuse.
+        $orderId = $input->getString('order_id', '');
+        $order   = is_string($orderId) ? $this->loadOrder($orderId) : null;
+
+        if (
+            $order === null || ($order->orderpayment_type ?? '') !== $this->_name
+            || OrderProof::check((string) $order->order_id, (string) ($order->token ?? ''), $this->siteSecret(),
+                $input->getString(OrderProof::PARAM, '')) !== OrderProof::VALID
+            || self::resultPageSlot((string) $order->order_id) === ''
+        ) {
+            return;
+        }
+
+        // Settled, as J2Commerce turns its return away: paid (the status the settings name for a payment taken), or
+        // cancelled (the status the plugin sets where a payment taken was refunded or lost before the order was paid). Any
+        // other is J2Commerce's: one that waits for its payment, one whose payment failed (its return may settle them, and
+        // J2Commerce's steps for a payment taken follow), and any status the settings do not name.
+        $settled = array_diff(
+            [(int) $this->params->get('payment_status_success', 1), (int) $this->params->get('payment_status_cancelled', 6)],
+            [
+                self::J2COMMERCE_STATUS_NEW,
+                (int) $this->params->get('payment_status_pending', 4),
+                (int) $this->params->get('payment_status_failed', 3),
+            ]
+        );
+
+        if (!in_array((int) $order->order_state_id, $settled, true)) {
+            return;
+        }
+
+        $this->log('Return without the order in the session, of an order settled, which J2Commerce turns away: its result'
+            . ' page is shown on J2Commerce\'s confirmation page. orderId=' . self::loggedOrderId((string) $order->order_id));
+
+        $app->setUserState(self::resultPageSlot((string) $order->order_id), $this->postPayment((object) []));
+        $app->redirect($this->confirmationPageUrl($order));
+    }
+
+    /**
+     * J2Commerce's confirmation page, before J2Commerce renders it: the result page kept for its order (onAfterRoute), in
+     * the slot it reads, and out of the order's own. A page asked for with no page kept is left as J2Commerce's own return
+     * set it.
+     */
+    private function showKeptResultPage(): void
+    {
+        $app     = Factory::getApplication();
+        $orderId = $app->getInput()->getString('order_id', '');
+        $slot    = is_string($orderId) ? self::resultPageSlot($orderId) : '';
+        $page    = $slot === '' ? null : $app->getUserState($slot);
+
+        if (!is_string($page)) {
+            return;
+        }
+
+        $app->setUserState('j2commerce.confirmation_plugin_html', $page);
+        $app->setUserState($slot, null);
+    }
+
+    /** The session's slot of an order's result page; '' for an order id that can name none. */
+    private static function resultPageSlot(string $orderId): string
+    {
+        return preg_match('/^[A-Za-z0-9_-]{1,64}$/D', $orderId) === 1 ? 'plg_j2commerce_payment_paymenthood.result_' . $orderId : '';
+    }
+
+    /** J2Commerce's confirmation page of an order, which the order's token opens without a session (its ConfirmationModel). */
+    private function confirmationPageUrl(object $order): string
+    {
+        $url = 'index.php?option=com_j2commerce&view=confirmation&order_id=' . urlencode((string) $order->order_id)
+            . '&token=' . urlencode((string) ($order->token ?? ''));
+
+        // Joomla's router answers null for an address it cannot route (and will throw from Joomla 7): the address as it is.
+        try {
+            $routed = Route::_($url, false);
+        } catch (\Throwable) {
+            $routed = null;
+        }
+
+        return is_string($routed) && $routed !== '' ? $routed : $url;
     }
 
     public function onProcessWebhook(Event $event): void
@@ -1328,7 +1462,8 @@ JS);
      * End of a connect: PaymentHood sent the browser back with the project the merchant chose and a code for it.
      *
      * The checks are made in this order, and each one that fails ends the request with nothing stored. The connection
-     * is stored whole, in one statement, and only after PaymentHood has answered with both apps of the project.
+     * is stored whole, in one statement, and only after PaymentHood has answered with both apps of the project; the keys
+     * of a connection it replaces are retired once it is stored (retireConnection).
      */
     private function handleAjaxConnectCallback(): void
     {
@@ -1408,18 +1543,25 @@ JS);
             );
         }
 
-        // Everything of the connection at once, in place of the project that was connected before. The sandbox switch
-        // is a setting of the shop and is left as it is.
+        // Everything of the connection at once, in place of the project that was connected before, which is read just
+        // before, with no call between, so the keys retired below are the ones this store takes the place of. The sandbox
+        // switch is a setting of the shop and is left as it is.
         try {
+            $replaced = $this->connectionStore()->load();
             $this->connectionStore()->save($connection);
         } catch (\Throwable $e) {
             // Only the kind of the error is logged: a database error's text can quote the statement, which holds the keys.
+            // The connection before stays as it is, working: none of its keys is retired.
             $this->log('Connect: the connection could not be stored (' . get_class($e) . ').', Log::ERROR);
             $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_STORE_ERROR'), 'error');
         }
 
         $this->log('Connect: connected. projectId=' . $connection['project_id']
             . ' liveAppId=' . $connection['live_app_id'] . ' sandboxAppId=' . $connection['sandbox_app_id']);
+
+        // The keys of the connection it replaced are retired, as a disconnect retires them, before the new shops are
+        // subscribed; a warning for each that PaymentHood did not confirm goes with the connect's own result.
+        $warnings = $this->retireConnection($api, 'Connect: the old', $replaced, $connection);
 
         // Each app's shop is told where to post its payment events, the site's one address, and the token they carry.
         // One that is not told takes no events, and its app takes no payments (needsSetup) until the shop connects again:
@@ -1449,12 +1591,12 @@ JS);
             $this->connectionStore()->save($connection);
         } catch (\Throwable $e) {
             $this->log('Connect: the subscriptions could not be stored (' . get_class($e) . ').', Log::ERROR);
-            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_UNFINISHED'), 'error');
+            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_UNFINISHED'), 'error', $warnings);
         }
 
         if ($failed !== []) {
             $this->endConnectRequest(Text::sprintf('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_EVENTS_FAILED',
-                implode(', ', $failed)), 'error');
+                implode(', ', $failed)), 'error', $warnings);
         }
 
         $this->endConnectRequest(
@@ -1462,14 +1604,19 @@ JS);
                 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_SUCCESS',
                 htmlspecialchars($connection['project_name'], ENT_QUOTES, 'UTF-8')
             ),
-            'message'
+            'message',
+            $warnings
         );
     }
 
     /**
-     * Disconnect: a POST with Joomla's form token. It ends both apps' event subscriptions first, as far as PaymentHood can
-     * be told (a disconnect never fails for it), then removes the stored connection, whole: the shop then takes no
-     * PaymentHood payments until it is connected again.
+     * Disconnect: a POST with Joomla's form token. The connection is read once, at the start, and every call is made with
+     * that reading: for each key of the merchant API v2 it holds, its app's shop is told to send its events no more, then
+     * the key is retired at PaymentHood (retireConnection), as far as PaymentHood can be told (a disconnect never fails for
+     * it). Then the stored connection is removed, whole, where it is still that one: the shop then takes no PaymentHood
+     * payments until it is connected again. A connect finished while the calls were on their way is kept, and the
+     * administrator told so. What PaymentHood did not confirm (a key retired, events stopped) is told too, with where in
+     * the console to see to it.
      */
     private function handleAjaxDisconnect(): void
     {
@@ -1484,30 +1631,127 @@ JS);
             $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_TOKEN_ERROR'), 'error');
         }
 
-        $connection = $this->connection();
-        $projectId  = $connection['project_id'];
-        $api        = $this->api();
-
-        // Each app's shop is told to send its events no more, with the app's own key, while the shop still holds it.
-        foreach (['sandbox', 'live'] as $mode) {
-            if ($this->isConnected($mode) && $connection[$mode . '_shop_id'] !== '') {
-                $api->subscribeEvents($connection[$mode . '_app_id'], $connection[$mode . '_shop_id'],
-                    $connection[$mode . '_token'], null, null);
-            }
+        // Read here, past the request's cache, before any call: the one connection every call below acts on.
+        try {
+            $connection = $this->connectionStore()->load();
+        } catch (\Throwable $e) {
+            $this->log('Disconnect: the connection could not be read (' . get_class($e) . ').', Log::ERROR);
+            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISCONNECT_ERROR'), 'error');
         }
 
+        $warnings = $this->retireConnection($this->api(), 'Disconnect: the', $connection, null);
+
         try {
-            $this->connectionStore()->clear();
+            $removed = $this->connectionStore()->clearIfStill($connection);
         } catch (\Throwable $e) {
             $this->log('Disconnect: the connection could not be removed (' . get_class($e) . ').', Log::ERROR);
-            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISCONNECT_ERROR'), 'error');
+            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISCONNECT_ERROR'), 'error', $warnings);
         }
 
         // A connect that was started and not finished must not bring a connection back after this.
         $app->getSession()->remove(self::PENDING_CONNECT_KEY);
 
-        $this->log('Disconnected. projectId=' . $projectId . ' userId=' . (int) $app->getIdentity()->id);
-        $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISCONNECT_SUCCESS'), 'message');
+        if (!$removed) {
+            $this->log('Disconnect: the shop was connected again meanwhile, so that connection is kept. projectId='
+                . $connection['project_id'] . ' userId=' . (int) $app->getIdentity()->id, Log::WARNING);
+            $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISCONNECT_NEWER_KEPT'), 'warning', $warnings);
+        }
+
+        $this->log('Disconnected. projectId=' . $connection['project_id'] . ' userId=' . (int) $app->getIdentity()->id);
+        $this->endConnectRequest(Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISCONNECT_SUCCESS'), 'message', $warnings);
+    }
+
+    /**
+     * Retire a connection the shop forgets, by a disconnect, or by a connect in its place (another project, or the same
+     * one again): for each key of the merchant API v2 it holds, in either place, its app's shop is told to send its events
+     * no more, with that key, then the key is retired at PaymentHood with itself. Which keys are sent, and the mode each is
+     * named by (its own prefix's, whatever place it is in), is settled before any call; a token of v1 is never sent. A
+     * connect's new connection keeps its own: a shop of it is not ended (its new subscription replaces the old one, and
+     * ending it first would lose the events in between), and a key of it is not retired.
+     *
+     * Each app has one line in the log: its events' and its key's outcome, each with its HTTP status, never anything of an
+     * answer. For each that PaymentHood did not confirm, the administrator gets a warning, with the app's shop page in the
+     * console, or the console's apps where the app's or the shop's id is not held.
+     *
+     * @param string                     $subject     What the log line starts with: "Disconnect: the", "Connect: the old".
+     * @param array<string, string>      $connection  The connection forgotten, as read before any call.
+     * @param array<string, string>|null $replacement The connect's new connection, stored in its place; null for a
+     *                                                disconnect.
+     *
+     * @return string[] The warnings.
+     */
+    private function retireConnection(ApiClient $api, string $subject, array $connection, ?array $replacement): array
+    {
+        $apps = [];
+
+        foreach (['sandbox', 'live'] as $place) {
+            $key = $connection[$place . '_token'];
+
+            if (!ApiClient::isKey($key)) {
+                continue;
+            }
+
+            $appId  = $connection[$place . '_app_id'];
+            $shopId = $connection[$place . '_shop_id'];
+
+            $apps[] = [
+                'mode'     => ApiClient::isKey($key, 'live') ? 'live' : 'sandbox',
+                'appId'    => $appId,
+                'shopId'   => $shopId,
+                'key'      => $key,
+                'keepShop' => $replacement !== null && $appId !== '' && $shopId !== ''
+                    && $appId === $replacement[$place . '_app_id'] && $shopId === $replacement[$place . '_shop_id'],
+                'keepKey'  => $replacement !== null && in_array($key, [$replacement['sandbox_token'], $replacement['live_token']], true),
+            ];
+        }
+
+        $warnings = [];
+
+        foreach ($apps as $app) {
+            $events = match (true) {
+                $app['keepShop']       => ['kept (the new connection\'s)', true],
+                $app['appId'] === ''   => ['no_app_id', false],
+                $app['shopId'] === ''  => ['no_shop_id', false],
+                default                => self::retireOutcome($api->endEvents($app['appId'], $app['shopId'], $app['key']), 'stopped'),
+            };
+            $key    = $app['keepKey'] ? ['kept (the new connection\'s)', true]
+                : self::retireOutcome($api->retireKey($app['key']), 'retired', 204);
+
+            $this->log($subject . ' ' . $app['mode'] . ' app\'s events: ' . $events[0] . '; its key: ' . $key[0] . '. appId='
+                . $app['appId'], $events[1] && $key[1] ? Log::INFO : Log::WARNING);
+
+            $page = $app['appId'] !== '' && $app['shopId'] !== ''
+                ? self::PANEL_URL . '/apps/' . rawurlencode($app['appId']) . '/shops/' . rawurlencode($app['shopId'])
+                : self::PANEL_URL . '/apps';
+
+            foreach (['EVENTS' => $events[1], 'KEY' => $key[1]] as $what => $confirmed) {
+                if (!$confirmed) {
+                    $warnings[] = Text::sprintf('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_RETIRE_' . $what . '_UNCONFIRMED',
+                        Text::_('PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_MODE_' . strtoupper($app['mode'])),
+                        htmlspecialchars($page, ENT_QUOTES, 'UTF-8'));
+                }
+            }
+        }
+
+        return $warnings;
+    }
+
+    /**
+     * What a call of a retirement came to, in the log's words: the outcome asked for where its status says so (a 2xx, or
+     * the one status given), else why not, with the status where one came.
+     *
+     * @return array{0: string, 1: bool} The words, and whether PaymentHood confirmed it.
+     */
+    private static function retireOutcome(int $status, string $done, ?int $doneStatus = null): array
+    {
+        $confirmed = $doneStatus === null ? $status >= 200 && $status < 300 : $status === $doneStatus;
+
+        return match (true) {
+            $confirmed      => [$done . ' (HTTP ' . $status . ')', true],
+            $status === 0   => ['unreachable', false],
+            $status === 401 => ['refused (HTTP 401)', false],
+            default         => ['unexpected_status (HTTP ' . $status . ')', false],
+        };
     }
 
     /**
@@ -1620,12 +1864,20 @@ JS);
 
     /**
      * End a connect action of the administrator: the browser goes to the plugin's settings page, which shows the
-     * message. Nothing of the request's own address is kept, so no state or code stays in the address bar.
+     * message, and after it each warning. Nothing of the request's own address is kept, so no state or code stays in the
+     * address bar.
+     *
+     * @param string[] $warnings
      */
-    private function endConnectRequest(string $message, string $type): never
+    private function endConnectRequest(string $message, string $type, array $warnings = []): never
     {
         $app = Factory::getApplication();
         $app->enqueueMessage($message, $type);
+
+        foreach ($warnings as $warning) {
+            $app->enqueueMessage($warning, 'warning');
+        }
+
         $app->redirect($this->getSettingsUrl());
         exit;
     }

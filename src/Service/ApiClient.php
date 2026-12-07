@@ -9,8 +9,8 @@
  *
  * Payments go to PaymentHood's merchant API v2 (/v2/apps/{appId}/...) with the app's key, ph_live_... or ph_sandbox_...,
  * which the connect fetched; its refusals are problem details (RFC 9457), told apart by their status and code. The
- * connect, the payment events' subscription and the display-only lists of checkout methods and providers are the
- * console API's.
+ * connect, the payment events' subscription, a key's retirement at a disconnect and the display-only lists of checkout
+ * methods and providers are the console API's.
  */
 
 declare(strict_types=1);
@@ -28,6 +28,9 @@ final class ApiClient
     public const CONNECT_TIMEOUT = 10;
 
     public const TIMEOUT = 30;
+
+    /** Seconds for each call of a connection's retirement (an events' end, a key's retire): no page waits long for them. */
+    public const RETIRE_TIMEOUT = 10;
 
     /** startCheckout(): the buyer goes to the checkout session's address. */
     public const REDIRECT = 'redirect';
@@ -103,13 +106,20 @@ final class ApiClient
      * Joomla's HTTP client, with a connect timeout of its own: Joomla sets the connect timeout to the whole call's, and an
      * unreachable host would then hold a page for all of it. A call passes TIMEOUT (or less) as its total.
      *
+     * @param bool $guarded For a call whose key must reach PaymentHood's own address alone: curl or stream, told to follow
+     *                      no redirect, as Joomla's transports follow one by default and send the request's headers on to
+     *                      wherever it points, and its socket transport does so whatever it is told. Where neither is
+     *                      there, Joomla throws, and the call is not made.
+     *
      * @return \Joomla\CMS\Http\Http
      */
-    public static function http()
+    public static function http(bool $guarded = false)
     {
-        return HttpFactory::getHttp(\defined('CURLOPT_CONNECTTIMEOUT')
-            ? ['transport.curl' => [\CURLOPT_CONNECTTIMEOUT => self::CONNECT_TIMEOUT]]
-            : []);
+        $options = \defined('CURLOPT_CONNECTTIMEOUT') ? ['transport.curl' => [\CURLOPT_CONNECTTIMEOUT => self::CONNECT_TIMEOUT]] : [];
+
+        return $guarded
+            ? HttpFactory::getHttp($options + ['follow_location' => false], ['curl', 'stream'])
+            : HttpFactory::getHttp($options);
     }
 
     /** True when the app's id or a key of the merchant API v2 is missing. */
@@ -419,8 +429,7 @@ final class ApiClient
     {
         $reply = $this->send(
             'PUT',
-            rtrim($this->consoleApiUrl, '/') . '/api/apps/' . rawurlencode($appId) . '/shops/' . rawurlencode($shopId)
-                . '/event-subscription',
+            $this->eventSubscriptionUrl($appId, $shopId),
             $eventsUrl === null
                 ? ['url' => null]
                 : ['url' => $eventsUrl, 'authorizationHeaderScheme' => 'Bearer', 'authorizationHeaderParameter' => $token],
@@ -433,6 +442,39 @@ final class ApiClient
             : self::describe($reply)) . ' appId=' . $appId . ' shopId=' . $shopId, $done ? Log::INFO : Log::ERROR);
 
         return $reply['status'];
+    }
+
+    /**
+     * Tell an app's shop, of a connection the shop forgets, to send its payment events no more: the same PUT with no
+     * address, with the app's own key, through curl or stream alone, following no redirect, RETIRE_TIMEOUT at most. Nothing
+     * is logged here: the retirement logs its own line, with the status alone.
+     *
+     * @return int The HTTP status (2xx done), 0 when it could not be made or PaymentHood could not be reached.
+     */
+    public function endEvents(string $appId, string $shopId, string $key): int
+    {
+        return $this->send('PUT', $this->eventSubscriptionUrl($appId, $shopId), ['url' => null], $key, true)['status'];
+    }
+
+    /**
+     * Retire a key of the shop's at PaymentHood: DELETE /api/shop-keys/current, the key as its own bearer, as the key that
+     * calls retires itself, so a key the shop forgets is no longer one PaymentHood takes. Through curl or stream alone,
+     * following no redirect (its 3xx is the answer), RETIRE_TIMEOUT at most. Only 204 says the key is retired (now, or
+     * before, so asking again is harmless); a 401 is a key PaymentHood does not take from this server, and anything else
+     * (no answer, a fault) tells nothing. Nothing is logged here: the retirement logs its own line, with the status alone.
+     *
+     * @return int The HTTP status, 0 when it could not be made or PaymentHood could not be reached.
+     */
+    public function retireKey(string $key): int
+    {
+        return $this->send('DELETE', rtrim($this->consoleApiUrl, '/') . '/api/shop-keys/current', null, $key, true)['status'];
+    }
+
+    /** The address of an app's shop's event subscription at the console API. */
+    private function eventSubscriptionUrl(string $appId, string $shopId): string
+    {
+        return rtrim($this->consoleApiUrl, '/') . '/api/apps/' . rawurlencode($appId) . '/shops/' . rawurlencode($shopId)
+            . '/event-subscription';
     }
 
     // -----------------------------------------------------------------------
@@ -578,11 +620,19 @@ final class ApiClient
      * One call: its HTTP status, 0 where PaymentHood could not be reached, and its JSON answer. Neither the key nor the
      * answer is logged here: an answer can hold keys, secrets or the buyer's checkout address.
      *
-     * @param array|object|null $body Sent as JSON; an object for {}.
+     * Every call that carries a bearer (an app's key, or a connect's code) goes through curl or stream alone, following no
+     * redirect (http()'s guard): its 3xx is the answer, and where neither transport is there it is not made, as where
+     * PaymentHood cannot be reached. This is the one place the client sends such a call, so none can go another way.
+     *
+     * @param array|object|null $body     Sent as JSON; an object for {}.
+     * @param bool              $retiring A call of a connection's retirement: RETIRE_TIMEOUT at most, and where it cannot
+     *                                    be made, its caller logs why in words of its own, so nothing of the transport's
+     *                                    error is logged here.
      *
      * @return array{status: int, json: mixed}
      */
-    private function send(string $method, string $url, array|object|null $body = null, ?string $bearer = null): array
+    private function send(string $method, string $url, array|object|null $body = null, ?string $bearer = null,
+        bool $retiring = false): array
     {
         $headers = ['Accept' => 'application/json'];
 
@@ -600,16 +650,21 @@ final class ApiClient
             );
         }
 
+        $timeout = $retiring ? self::RETIRE_TIMEOUT : self::TIMEOUT;
+
         try {
-            $http     = self::http();
+            $http     = self::http($bearer !== null);
             $response = match ($method) {
-                'GET'  => $http->get($url, $headers, self::TIMEOUT),
-                'POST' => $http->post($url, $data, $headers, self::TIMEOUT),
-                'PUT'  => $http->put($url, $data, $headers, self::TIMEOUT),
+                'GET'    => $http->get($url, $headers, $timeout),
+                'POST'   => $http->post($url, $data, $headers, $timeout),
+                'PUT'    => $http->put($url, $data, $headers, $timeout),
+                'DELETE' => $http->delete($url, $headers, $timeout),
             };
         } catch (\Throwable $e) {
-            $this->log($method . ' ' . strtok($url, '?') . ': PaymentHood could not be reached (' . get_class($e) . ' - '
-                . self::redact($e->getMessage()) . ').', Log::WARNING);
+            if (!$retiring) {
+                $this->log($method . ' ' . strtok($url, '?') . ': PaymentHood could not be reached (' . get_class($e) . ' - '
+                    . self::redact($e->getMessage()) . ').', Log::WARNING);
+            }
 
             return ['status' => 0, 'json' => null];
         }

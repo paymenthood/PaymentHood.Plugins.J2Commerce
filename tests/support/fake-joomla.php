@@ -1,9 +1,9 @@
 <?php
 // Stand-ins for the parts of Joomla and J2Commerce that the plugin's connect, its payment events and the buyer's pages
-// touch, for the plain-PHP checks in tests/webhook-order-check.php: the application (its input, session, site secret,
-// logged-in administrator, messages and end), Joomla's form token, the order table, the order history, the stored
-// connection (the plugin's row of #__extensions), the HTTP client, the log and php://input. No Joomla, no J2Commerce, no
-// database and no network.
+// touch, for the plain-PHP checks in tests/webhook-order-check.php: the application (its input, session and user state,
+// site secret, logged-in administrator, messages and end), Joomla's form token and router, the order table, the order
+// history, the stored connection (the plugin's row of #__extensions), the HTTP client, the log and php://input. No Joomla,
+// no J2Commerce, no database and no network.
 //
 // They do what the real ones do only as far as the plugin uses them. What Joomla and J2Commerce do around the plugin
 // (com_ajax, checkout.confirmPayment, the session) is not checked by them.
@@ -64,8 +64,9 @@ namespace PaymenthoodChecks {
         /** The plugin's params as #__extensions holds them (where versions before 1.1.0 kept the connection). */
         public static array $extensionParams = [];
 
-        /** Whether the plugin's row of #__extensions cannot be read, as a database error makes it. */
+        /** Whether the plugin's row of #__extensions cannot be read, or cannot be written, as a database error makes it. */
         public static bool $extensionFails = false;
+        public static bool $extensionWriteFails = false;
 
         /**
          * @var array<string, array<string, mixed>> What another writer changes on an order (by its order_id) just before
@@ -78,11 +79,18 @@ namespace PaymenthoodChecks {
         public static array $transactions = [];
 
         /**
-         * @var array<int, array{0: string, 1: string, 2: int, 3: string, 4?: int}> method, a part of the address, code, body,
-         *                                                                           and how many times it answers (always
-         *                                                                           where not given)
+         * @var array<int, array{0: string, 1: string, 2: int, 3: string, 4?: int|null, 5?: string|null, 6?: array}> method,
+         *     a part of the address, code, body, how many times it answers (always where not given or null), the
+         *     Authorization header of the only calls it answers (any where not given or null), and a connection another
+         *     request stores while this call is on its way (none where not given)
          */
         public static array $httpAnswers = [];
+
+        /** Joomla's HTTP transports this server has (HttpFactory picks among them). */
+        public static array $httpTransports = ['curl', 'socket', 'stream'];
+
+        /** Joomla's user state of the session (getUserState / setUserState), by its full key, as the request left it. */
+        public static array $userState = [];
 
         /** @var array<string, array<string, mixed>> The orders by their order_id, as they are at the end. */
         public static array $orders = [];
@@ -129,7 +137,10 @@ namespace PaymenthoodChecks {
             self::$requestBase     = $case['requestBase'] ?? self::BASE;
             self::$extensionParams = $case['pluginParams'] ?? [];
             self::$extensionFails  = $case['connectionFails'] ?? false;
+            self::$extensionWriteFails = $case['connectionWriteFails'] ?? false;
             self::$onLock          = $case['onLock'] ?? [];
+            self::$userState       = $case['userState'] ?? [];
+            self::$httpTransports  = $case['transports'] ?? ['curl', 'socket', 'stream'];
             self::$app             = new FakeApplication();
             self::$session         = new FakeSession($case['sessionData'] ?? []);
             self::$db              = new FakeDatabase();
@@ -204,6 +215,7 @@ namespace PaymenthoodChecks {
                 'dbWritesAt'  => self::$dbWritesAt,
                 'messages'    => self::$messages,
                 'sessionData' => self::$session?->all() ?? [],
+                'userState'   => self::$userState,
                 'locks'       => self::$locks,
                 'transactions' => self::$transactions,
                 'phpErrors'   => self::$phpErrors,
@@ -255,6 +267,19 @@ namespace PaymenthoodChecks {
         public function enqueueMessage($message, $type = 'message'): void
         {
             World::$messages[] = ['message' => (string) $message, 'type' => (string) $type];
+        }
+
+        /** The session's user state, where J2Commerce keeps the order of its checkout (j2commerce.order_id). */
+        public function getUserState($key, $default = null)
+        {
+            return World::$userState[$key] ?? $default;
+        }
+
+        public function setUserState($key, $value)
+        {
+            World::$userState[$key] = $value;
+
+            return $value;
         }
 
         public function bootComponent($component): FakeComponent
@@ -594,6 +619,10 @@ namespace PaymenthoodChecks {
         public function execute(): bool
         {
             if ($this->query !== null && $this->query->type === 'update') {
+                if (World::$extensionWriteFails && $this->query->table === '`#__extensions`') {
+                    throw new \RuntimeException('The database is down in this check.');
+                }
+
                 World::$dbWrites[]   = $this->query->sets;
                 World::$dbWritesAt[] = count(World::$httpCalls);
             }
@@ -651,8 +680,13 @@ namespace PaymenthoodChecks {
      */
     final class FakeHttp
     {
-        /** @param array $options What HttpFactory::getHttp() was given: the transport's options among them. */
-        public function __construct(private array $options = [])
+        /**
+         * @param array      $options    What HttpFactory::getHttp() was given: the transport's options among them.
+         * @param array|null $transports The transports it was limited to, null for any.
+         * @param string     $transport  The one it took.
+         */
+        public function __construct(private array $options = [], private ?array $transports = null,
+            private string $transport = 'curl')
         {
         }
 
@@ -676,28 +710,45 @@ namespace PaymenthoodChecks {
             return $this->call('PATCH', $url, $data, $headers, $timeout);
         }
 
+        public function delete($url, $headers = [], $timeout = null, $data = null)
+        {
+            return $this->call('DELETE', $url, $data, $headers, $timeout);
+        }
+
         private function call(string $method, string $url, $body, array $headers, $timeout)
         {
             World::$httpCalls[] = [
-                'method'         => $method,
-                'url'            => $url,
-                'body'           => $body,
-                'headers'        => $headers,
-                'timeout'        => $timeout,
-                'connectTimeout' => \defined('CURLOPT_CONNECTTIMEOUT')
+                'method'           => $method,
+                'url'              => $url,
+                'body'             => $body,
+                'headers'          => $headers,
+                'timeout'          => $timeout,
+                'connectTimeout'   => \defined('CURLOPT_CONNECTTIMEOUT')
                     ? ($this->options['transport.curl'][\CURLOPT_CONNECTTIMEOUT] ?? null)
                     : 'no curl',
+                // As Joomla's transports read it: follow_location (true unless given), which a curl option of the same
+                // meaning given in transport.curl overrides for curl.
+                'followsRedirects' => (bool) ((\defined('CURLOPT_FOLLOWLOCATION')
+                    ? ($this->options['transport.curl'][\CURLOPT_FOLLOWLOCATION] ?? null) : null)
+                    ?? $this->options['follow_location'] ?? true),
+                'transports'       => $this->transports ?? 'any',
+                'transport'        => $this->transport,
             ];
 
             foreach (World::$httpAnswers as $index => $fit) {
                 [$answerMethod, $part, $code, $answer] = $fit;
 
                 if ($answerMethod !== $method || !str_contains($url, $part)
-                    || (isset($fit[4]) && (World::$httpUses[$index] ?? 0) >= $fit[4])) {
+                    || (isset($fit[4]) && (World::$httpUses[$index] ?? 0) >= $fit[4])
+                    || (isset($fit[5]) && ($headers['Authorization'] ?? null) !== $fit[5])) {
                     continue;
                 }
 
                 World::$httpUses[$index] = (World::$httpUses[$index] ?? 0) + 1;
+
+                if (isset($fit[6])) {
+                    World::$customData = json_encode(['connection' => $fit[6]]);
+                }
 
                 return (object) ['code' => $code, 'body' => $answer, 'headers' => []];
             }
@@ -820,6 +871,18 @@ namespace Joomla\CMS\Uri {
     }
 }
 
+namespace Joomla\CMS\Router {
+
+    /** Joomla's router: an address stays as it is (no SEF), its & made &amp; where xhtml is asked for, as Joomla does. */
+    class Route
+    {
+        public static function _($url, $xhtml = true, $tls = 0, $absolute = false)
+        {
+            return $xhtml ? str_replace('&', '&amp;', (string) $url) : (string) $url;
+        }
+    }
+}
+
 namespace Joomla\CMS\Language {
 
     class Language
@@ -871,9 +934,21 @@ namespace Joomla\CMS\Http {
 
     class HttpFactory
     {
+        /**
+         * As Joomla's: the first of the transports named that this server has, where some are named; else the first it has
+         * in Joomla's own order, curl, then the others alphabetically (socket before stream). None, and it throws.
+         */
         public static function getHttp($options = [], $adapters = null)
         {
-            return new \PaymenthoodChecks\FakeHttp(is_array($options) ? $options : []);
+            $limited = $adapters === null ? null : array_map('strtolower', (array) $adapters);
+            $order   = $limited ?? ['curl', 'socket', 'stream'];
+            $chosen  = array_values(array_intersect($order, \PaymenthoodChecks\World::$httpTransports))[0] ?? null;
+
+            if ($chosen === null) {
+                throw new \RuntimeException('No transport driver available.');
+            }
+
+            return new \PaymenthoodChecks\FakeHttp(is_array($options) ? $options : [], $limited, $chosen);
         }
     }
 }

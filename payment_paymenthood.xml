@@ -5,9 +5,9 @@
     <copyright>(C) 2024-2026 OmegaHood LLC</copyright>
     <authorEmail>support@paymenthood.com</authorEmail>
     <authorUrl>https://www.paymenthood.com</authorUrl>
-    <creationDate>2026-12-03</creationDate>
+    <creationDate>2026-12-06</creationDate>
     <license>GNU General Public License version 2 or later; see LICENSE.txt</license>
-    <version>1.2.1</version>
+    <version>1.2.2</version>
     <description>PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_XML_DESCRIPTION</description>
 
     <namespace path="src">J2Commerce\Plugin\J2Commerce\PaymentPaymenthood</namespace>

@@ -339,7 +339,7 @@ function request(array $case): array
 
     $state += ['logs' => [], 'errorLogs' => [], 'httpCalls' => [], 'orderLoads' => [], 'orderWrites' => [], 'orders' => [],
         'history' => [], 'layouts' => [], 'dbWrites' => [], 'messages' => [], 'sessionData' => [], 'locks' => [],
-        'transactions' => [], 'dbWritesAt' => [], 'result' => null, 'redirect' => null, 'historyOutside' => 0];
+        'transactions' => [], 'dbWritesAt' => [], 'result' => null, 'redirect' => null, 'historyOutside' => 0, 'userState' => []];
     $logs  = array_merge($logs, $state['logs']);
     $calls = array_merge($calls, $state['httpCalls']);
 
@@ -1677,6 +1677,112 @@ foreach (['with no session at all' => '', 'in another browser\'s session' => OTH
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
+section('A return J2Commerce turns away before the plugin runs (no order in the session, the order settled): its result page');
+
+// Joomla routes a request (onAfterRoute) before J2Commerce's checkout.confirmPayment runs it, and J2Commerce's system plugin
+// imports this group before that. Without a form token, J2Commerce 6 takes a return only for the order its session holds,
+// else for an order of the gateway that is not settled yet (CheckoutController::isGatewayReturnFor); a settled one it sends
+// to the checkout before any payment plugin runs. These checks stand in for the request as Joomla routed it.
+const CONFIRMATION_OF_A = 'index.php?option=com_j2commerce&view=confirmation&order_id=' . ORDER_A . '&token=' . TOKEN_A;
+
+// The result page the plugin keeps for an order's confirmation page, in the session's slot of that order; and J2Commerce's
+// own slot, which its confirmation page reads.
+const PAGE_OF           = 'plg_j2commerce_payment_paymenthood.result_';
+const J2COMMERCE_PAGE   = 'j2commerce.confirmation_plugin_html';
+
+function routedReturn(array $query, array $more = []): array
+{
+    return request($more + [
+        'method'    => 'onAfterRoute',
+        'eventName' => 'onAfterRoute',
+        'query'     => $query,
+        'orders'    => recorded(1),
+        'http'      => paymentAnswers(),
+    ]);
+}
+
+/** A request the plugin leaves to J2Commerce: nothing asked, shown, kept or changed, and no end of its own. */
+function leftToJ2Commerce(array $state, array $userState = []): bool
+{
+    return $state['ended'] === 'returned' && $state['redirect'] === null && $state['output'] === '' && $state['httpCalls'] === []
+        && $state['layouts'] === [] && $state['orderWrites'] === [] && $state['userState'] === $userState && clean($state);
+}
+
+check('the plugin takes Joomla\'s onAfterRoute', (\J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Extension\Paymenthood::getSubscribedEvents()
+    ['onAfterRoute'] ?? null) === 'onAfterRoute');
+
+foreach (['no session' => [], 'another payment method\'s order in the session' => ['j2commerce.order_id' => ORDER_C]] as $what => $userState) {
+    foreach (['' => 'the return', 'display' => 'the result page'] as $paction => $page) {
+        $state = routedReturn(pageQuery($paction), ['userState' => $userState, 'session' => '']);
+        check("$page, $what, of an order a payment event confirmed: its result page, kept in the session's slot of that order"
+            . ' alone, J2Commerce\'s own slot left as it is', ($state['userState'][PAGE_OF . ORDER_A] ?? null) === '[layout:postpayment]'
+            && !array_key_exists(J2COMMERCE_PAGE, $state['userState'])
+            && (layout($state, 'postpayment')['payment_state'] ?? '') === 'paid' && stateOf($state, ORDER_A) === 1);
+        check("and the buyer sent to J2Commerce's confirmation page of the order, by its token", $state['ended'] === 'redirect'
+            && $state['redirect'] === CONFIRMATION_OF_A && count(logsWith($state, 'Return without the order in the session')) === 1
+            && clean($state));
+    }
+}
+
+$state = routedReturn(pageQuery(), ['orders' => recorded(6)]);
+check('an order cancelled (the status the plugin sets for a payment taken and then refunded or lost), no session: taken the'
+    . ' same way', $state['redirect'] === CONFIRMATION_OF_A && is_string($state['userState'][PAGE_OF . ORDER_A] ?? null) && clean($state));
+
+// Two returns of two orders, in two tabs of one session: each order keeps its own page.
+$bothSettled = recorded(1);
+$bothSettled[ORDER_B]['order_state_id'] = 1;
+$first       = routedReturn(pageQuery(), ['orders' => $bothSettled]);
+$second      = routedReturn(['order_id' => ORDER_B, 'ph_proof' => proof(ORDER_B)] + pageQuery(),
+    ['orders' => $bothSettled, 'userState' => $first['userState']]);
+check('two returns of two orders keep two pages, each in its order\'s slot', is_string($second['userState'][PAGE_OF . ORDER_A] ?? null)
+    && is_string($second['userState'][PAGE_OF . ORDER_B] ?? null)
+    && $second['redirect'] === 'index.php?option=com_j2commerce&view=confirmation&order_id=' . ORDER_B . '&token=' . TOKEN_B
+    && clean($first) && clean($second));
+
+// J2Commerce's confirmation page, as Joomla routed it: the page kept for its order goes into J2Commerce's slot, which the page
+// reads next, and leaves the order's slot; another order's page stays kept for its own.
+$kept         = [PAGE_OF . ORDER_A => 'page of A', PAGE_OF . ORDER_B => 'page of B'];
+$confirmation = static fn (string $orderId, string $token, array $userState): array => routedReturn(['option' => 'com_j2commerce',
+    'view' => 'confirmation', 'order_id' => $orderId, 'token' => $token], ['userState' => $userState, 'http' => []]);
+$state = $confirmation(ORDER_B, TOKEN_B, $kept);
+check('the confirmation page of order B: B\'s page in J2Commerce\'s slot, B\'s slot emptied, A\'s page still kept',
+    ($state['userState'][J2COMMERCE_PAGE] ?? null) === 'page of B' && ($state['userState'][PAGE_OF . ORDER_B] ?? null) === null
+    && ($state['userState'][PAGE_OF . ORDER_A] ?? null) === 'page of A' && $state['ended'] === 'returned' && $state['redirect'] === null
+    && $state['httpCalls'] === [] && clean($state));
+$state = $confirmation(ORDER_A, TOKEN_A, $state['userState']);
+check('then the confirmation page of order A, in the other tab: A\'s page', ($state['userState'][J2COMMERCE_PAGE] ?? null) === 'page of A'
+    && ($state['userState'][PAGE_OF . ORDER_A] ?? null) === null && clean($state));
+$state = $confirmation(ORDER_A, TOKEN_A, [J2COMMERCE_PAGE => 'J2Commerce\'s own return']);
+check('the confirmation page of an order with no page kept: J2Commerce\'s slot left as its own return set it',
+    leftToJ2Commerce($state, [J2COMMERCE_PAGE => 'J2Commerce\'s own return']));
+
+foreach ([
+    'the session holds the order'                       => [[], ['j2commerce.order_id' => ORDER_A]],
+    'the session holds another order of PaymentHood\'s'  => [[], ['j2commerce.order_id' => ORDER_B]],
+    'an order New (no payment yet)'                     => [['orders' => recorded(5)], []],
+    'an order pending'                                  => [['orders' => recorded(4)], []],
+    'an order failed'                                   => [['orders' => recorded(3)], []],
+    'an order shipped (no status the settings name)'    => [['orders' => recorded(7)], []],
+    'an order processed (no status the settings name)'  => [['orders' => recorded(2)], []],
+    'an order in a custom unpaid status'                => [['orders' => recorded(9)], []],
+    'no proof'                                          => [['query' => ['ph_proof' => ''] + pageQuery()], []],
+    'a wrong proof'                                     => [['query' => ['ph_proof' => WRONG_PROOF] + pageQuery()], []],
+    'an order paid otherwise, with its proof'           => [['query' => ['order_id' => ORDER_C, 'ph_proof' => proof(ORDER_C)] + pageQuery()], []],
+    'an order that is not there'                        => [['query' => ['order_id' => NO_ORDER] + pageQuery()], []],
+    'the cancel'                                        => [['query' => pageQuery('cancel')], []],
+    'paction=process'                                   => [['query' => pageQuery('process')], []],
+    'a POST'                                            => [['httpMethod' => 'POST'], []],
+    'another payment method\'s return'                  => [['query' => ['orderpayment_type' => 'payment_cash'] + pageQuery()], []],
+    'another task of the checkout'                      => [['query' => ['task' => 'checkout.confirm'] + pageQuery()], []],
+    'another component'                                 => [['query' => ['option' => 'com_content'] + pageQuery()], []],
+    'the administrator'                                 => [['client' => 'administrator', 'user' => ['id' => 7]], []],
+    'values in parts'                                   => [['query' => ['task' => ['checkout.confirmPayment'], 'paction' => ['']] + pageQuery()], []],
+] as $what => [$more, $userState]) {
+    $state = routedReturn($more['query'] ?? pageQuery(), ['userState' => $userState] + $more);
+    check("$what: left to J2Commerce, which takes it to the plugin's own page, or turns it away", leftToJ2Commerce($state, $userState));
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
 section('The pay action: the payment of the merchant API v2, its checkout session, and the proof on every address');
 
 $state   = pay(['order_id' => ORDER_A, 'ph_proof' => proof(ORDER_A)], ['http' => checkoutAnswers()]);
@@ -2004,6 +2110,7 @@ $answer = static function (array $changes = []): string {
     return json_encode(['projectId' => PROJECT_ID, 'projectName' => 'Shop B', 'apps' => $apps]);
 };
 
+// The callback of a shop's first connect, holding no connection, unless the case gives one.
 $callback = static function (array $http, array $more = []) use ($admin, $actionQuery): array {
     $state = 'c0ffee' . str_repeat('0123456789', 5) . 'abcdefab';
 
@@ -2012,6 +2119,7 @@ $callback = static function (array $http, array $more = []) use ($admin, $action
         'query'       => $actionQuery + ['action' => 'connectcallback', 'paymenthood_state' => $state, 'projectId' => PROJECT_ID,
             'authorizationCode' => CODE],
         'http'        => $http,
+        'connection'  => [],
     ]);
 };
 
@@ -2108,35 +2216,394 @@ foreach ([
         && $state['messages'] === [['message' => 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_UNEXPECTED_ANSWER', 'type' => 'error']] && clean($state));
 }
 
-// A disconnect ends both apps' event subscriptions, as far as PaymentHood can be told, before the keys are gone.
-$disconnect = static function (array $more) use ($admin, $actionQuery): array {
+// A key the shop forgets is retired at PaymentHood with the key itself (the key that calls retires itself), after its shop's
+// events are ended with it: by a disconnect, and by a connect in place of the connection the shop holds. Those calls, and
+// the connect's own subscriptions, go through curl or stream alone (Joomla's socket transport follows a redirect with the
+// key), follow no redirect, and the retirement's wait 10 s at most.
+const SHOP_KEYS_URL = 'https://console-api.paymenthood.com/api/shop-keys/current';
+const BODY_MARK     = 'of-the-answer-body-not-for-a-log-or-a-page-7Rq2';
+const CONSOLE_APPS  = 'https://console.paymenthood.com/apps';
+
+/** The connection another request saves (a reconnect) while a call of a disconnect is on its way. */
+const NEWER_CONNECTION = ['sandbox_app_id' => 'newsandboxapp', 'sandbox_token' => NEW_SANDBOX_KEY, 'sandbox_shop_id' => NEW_SANDBOX_SHOP,
+    'live_app_id' => 'newliveapp', 'live_token' => NEW_LIVE_KEY, 'live_shop_id' => NEW_LIVE_SHOP] + CONNECTION;
+
+$retired  = ['DELETE', '/api/shop-keys/current', 204, ''];
+$ended    = static function (array $put, string $appId, string $shopId, string $key): bool {
+    return $put['url'] === 'https://console-api.paymenthood.com/api/apps/' . $appId . '/shops/' . $shopId . '/event-subscription'
+        && ($put['headers']['Authorization'] ?? '') === 'Bearer ' . $key && json_decode((string) $put['body'], true) === ['url' => null];
+};
+$retiring = static function (array $delete, string $key): bool {
+    return $delete['url'] === SHOP_KEYS_URL && ($delete['headers']['Authorization'] ?? '') === 'Bearer ' . $key
+        && ($delete['headers']['Accept'] ?? '') === 'application/json' && $delete['body'] === null
+        && $delete['followsRedirects'] === false;
+};
+// A call of the retirement: curl or stream alone, no redirect followed, 10 s at most.
+$restricted = static fn (array $call): bool => $call['transports'] === ['curl', 'stream'] && $call['followsRedirects'] === false
+    && $call['timeout'] === 10;
+// Where among a request's calls the one of this method with this key came; -1 for none.
+$at = static function (array $state, string $method, string $key): int {
+    foreach ($state['httpCalls'] as $index => $call) {
+        if ($call['method'] === $method && ($call['headers']['Authorization'] ?? '') === 'Bearer ' . $key) {
+            return $index;
+        }
+    }
+
+    return -1;
+};
+// The calls of this method with this key.
+$callsWith = static function (array $state, string $method, string $key): array {
+    return array_values(array_filter($state['httpCalls'], static function (array $call) use ($method, $key): bool {
+        return $call['method'] === $method && ($call['headers']['Authorization'] ?? '') === 'Bearer ' . $key;
+    }));
+};
+// The warnings where PaymentHood did not confirm an app's key retired, or its events stopped: each with its shop's page in
+// the console, or the console's apps where the app's or the shop's id is not held.
+$link          = static fn (string $appId, string $shopId): string => $appId !== '' && $shopId !== ''
+    ? CONSOLE_APPS . '/' . $appId . '/shops/' . $shopId : CONSOLE_APPS;
+$keyWarning    = static fn (string $mode, string $appId, string $shopId): array => ['message'
+    => 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_RETIRE_KEY_UNCONFIRMED(PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_MODE_' . strtoupper($mode) . ', '
+    . $link($appId, $shopId) . ')', 'type' => 'warning'];
+$eventsWarning = static fn (string $mode, string $appId, string $shopId): array => ['message'
+    => 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_RETIRE_EVENTS_UNCONFIRMED(PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_MODE_' . strtoupper($mode) . ', '
+    . $link($appId, $shopId) . ')', 'type' => 'warning'];
+// Nothing of an answer (its body, type, code, detail) nor of a transport's error in a log line or a message.
+$nothingOfTheAnswer = static function (array $state): bool {
+    $said = implode("\n", $state['logs']) . json_encode($state['messages']);
+
+    foreach ([BODY_MARK, 'AuthenticationException', 'ApiException', 'internalError', 'RuntimeException', 'There is no network',
+        'No transport driver'] as $text) {
+        if (str_contains($said, $text)) {
+            return false;
+        }
+    }
+
+    return true;
+};
+$apps  = ['sandbox' => [SANDBOX_KEY, SANDBOX_APP, SANDBOX_SHOP], 'live' => [LIVE_KEY, LIVE_APP, LIVE_SHOP]];
+$error = static fn (string $type): string => json_encode(['TypeName' => $type, 'Message' => BODY_MARK]);
+// Each answer of a key's retire, what the plugin makes of it, and the line's words for it.
+$keyAnswers = [
+    'cannot be reached'                          => [null, 'unreachable'],
+    'answers 500'                                => [[500, problem(500, 'internalError', BODY_MARK)], 'unexpected_status (HTTP 500)'],
+    'answers 401 (no such key from this server)' => [[401, $error('AuthenticationException')], 'refused (HTTP 401)'],
+    'answers 200, which is no 204'               => [[200, '{}'], 'unexpected_status (HTTP 200)'],
+    'answers a redirect (307), not followed'     => [[307, ''], 'unexpected_status (HTTP 307)'],
+];
+
+// A connect in place of the connection the shop holds (another project, or the same one again) retires the old one's keys
+// as a disconnect does: once the new connection is stored, with the old one as it was read just before that store, and
+// before the new shops are subscribed.
+$connected    = ['message' => 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_SUCCESS(Shop B)', 'type' => 'message'];
+$replacements = [];
+$replace      = static function (array $http, array $more = []) use ($callback): array {
+    return $callback($http, $more + ['connection' => CONNECTION]);
+};
+$storedNew = static function (array $state, string $sandboxApp = 'newsandboxapp', string $sandboxShop = NEW_SANDBOX_SHOP,
+    string $liveApp = 'newliveapp', string $liveShop = NEW_LIVE_SHOP): bool {
+    $stored = storedConnection($state) ?? [];
+
+    return count($state['dbWrites']) === 2 && ($stored['project_id'] ?? '') === PROJECT_ID
+        && ($stored['sandbox_app_id'] ?? '') === $sandboxApp && ($stored['sandbox_token'] ?? '') === NEW_SANDBOX_KEY
+        && ($stored['sandbox_shop_id'] ?? '') === $sandboxShop && ($stored['live_app_id'] ?? '') === $liveApp
+        && ($stored['live_token'] ?? '') === NEW_LIVE_KEY && ($stored['live_shop_id'] ?? '') === $liveShop
+        && ($stored['sandbox_subscribed'] ?? '') === '1' && ($stored['live_subscribed'] ?? '') === '1';
+};
+
+$state          = $replace([['POST', '/connections', 200, $answer()], ['PUT', '/event-subscription', 200, '{}'], $retired]);
+$replacements[] = $state;
+$oldCalls       = [$at($state, 'PUT', SANDBOX_KEY), $at($state, 'DELETE', SANDBOX_KEY), $at($state, 'PUT', LIVE_KEY),
+    $at($state, 'DELETE', LIVE_KEY)];
+$newPuts        = [$callsWith($state, 'PUT', NEW_SANDBOX_KEY)[0] ?? [], $callsWith($state, 'PUT', NEW_LIVE_KEY)[0] ?? []];
+$tokens         = storedConnection($state) ?? [];
+check('a connect to another project: each old app\'s shop told to send its events no more, with its old key, then that key'
+    . ' retired (DELETE /api/shop-keys/current, its own bearer, no redirect followed)', min($oldCalls) >= 0
+    && $ended($callsWith($state, 'PUT', SANDBOX_KEY)[0], SANDBOX_APP, SANDBOX_SHOP, SANDBOX_KEY)
+    && $ended($callsWith($state, 'PUT', LIVE_KEY)[0], LIVE_APP, LIVE_SHOP, LIVE_KEY)
+    && $retiring($callsWith($state, 'DELETE', SANDBOX_KEY)[0], SANDBOX_KEY) && $retiring($callsWith($state, 'DELETE', LIVE_KEY)[0], LIVE_KEY)
+    && $oldCalls[0] < $oldCalls[1] && $oldCalls[2] < $oldCalls[3]);
+check('only once the new connection is stored (the exchange its one call before), and before the new shops are subscribed',
+    min($oldCalls) >= 0 && ($state['dbWritesAt'][0] ?? -1) === 1 && $at($state, 'POST', CODE) === 0 && min($oldCalls) >= 1
+    && max($oldCalls) < $at($state, 'PUT', NEW_SANDBOX_KEY) && max($oldCalls) < $at($state, 'PUT', NEW_LIVE_KEY));
+check('the old shops\' ends and keys\' retires through curl or stream alone, no redirect followed, 10 s at most; the new'
+    . ' subscriptions through curl or stream alone, no redirect followed, 30 s', min($oldCalls) >= 0
+    && count(array_filter($oldCalls, static fn (int $index): bool => $restricted($state['httpCalls'][$index]))) === 4
+    && ($newPuts[0]['transports'] ?? null) === ['curl', 'stream'] && ($newPuts[0]['followsRedirects'] ?? null) === false
+    && ($newPuts[0]['timeout'] ?? null) === 30 && ($newPuts[1]['transports'] ?? null) === ['curl', 'stream']);
+check('the new connection stored and subscribed as before, the administrator told it is connected, with no warning',
+    $storedNew($state) && $state['dbWritesAt'] === [1, 7]
+    && $subscribe($newPuts[0], 'newsandboxapp', NEW_SANDBOX_SHOP, NEW_SANDBOX_KEY, (string) ($tokens['sandbox_webhook_secret'] ?? '-'))
+    && $subscribe($newPuts[1], 'newliveapp', NEW_LIVE_SHOP, NEW_LIVE_KEY, (string) ($tokens['live_webhook_secret'] ?? '-'))
+    && $state['messages'] === [$connected] && clean($state));
+check('the log has a line for each old app, its events and its key, each with its HTTP status', count(logsWith($state,
+    'Connect: the old sandbox app\'s events: stopped (HTTP 200); its key: retired (HTTP 204). appId=' . SANDBOX_APP)) === 1
+    && count(logsWith($state, 'Connect: the old live app\'s events: stopped (HTTP 200); its key: retired (HTTP 204). appId=' . LIVE_APP)) === 1);
+
+// The same project again: its apps and shops are the ones held, with new keys.
+$same           = [0 => ['appId' => LIVE_APP, 'shopId' => LIVE_SHOP], 1 => ['appId' => SANDBOX_APP, 'shopId' => SANDBOX_SHOP]];
+$state          = $replace([['POST', '/connections', 200, $answer($same)], ['PUT', '/event-subscription', 200, '{}'], $retired]);
+$replacements[] = $state;
+$tokens         = storedConnection($state) ?? [];
+check('a reconnect to the same shops: their events not ended (the new subscription replaces each), no warning of them, set as'
+    . ' before, and the old keys retired all the same', $callsWith($state, 'PUT', SANDBOX_KEY) === [] && $callsWith($state, 'PUT', LIVE_KEY) === []
+    && count($callsWith($state, 'DELETE', SANDBOX_KEY)) === 1 && count($callsWith($state, 'DELETE', LIVE_KEY)) === 1
+    && $subscribe($callsWith($state, 'PUT', NEW_SANDBOX_KEY)[0] ?? [], SANDBOX_APP, SANDBOX_SHOP, NEW_SANDBOX_KEY,
+        (string) ($tokens['sandbox_webhook_secret'] ?? '-'))
+    && $subscribe($callsWith($state, 'PUT', NEW_LIVE_KEY)[0] ?? [], LIVE_APP, LIVE_SHOP, NEW_LIVE_KEY, (string) ($tokens['live_webhook_secret'] ?? '-'))
+    && $storedNew($state, SANDBOX_APP, SANDBOX_SHOP, LIVE_APP, LIVE_SHOP) && $state['messages'] === [$connected]
+    && count(logsWith($state, 'Connect: the old live app\'s events: kept (the new connection\'s); its key: retired (HTTP 204). appId=' . LIVE_APP)) === 1
+    && clean($state));
+
+$state          = $replace([['POST', '/connections', 200, $answer([0 => ['appId' => LIVE_APP]])], ['PUT', '/event-subscription', 200, '{}'],
+    $retired]);
+$replacements[] = $state;
+check('the same app with another shop: the old shop\'s events are ended, then its key retired', count($callsWith($state, 'PUT', LIVE_KEY)) === 1
+    && $ended($callsWith($state, 'PUT', LIVE_KEY)[0], LIVE_APP, LIVE_SHOP, LIVE_KEY) && $at($state, 'PUT', LIVE_KEY) < $at($state, 'DELETE', LIVE_KEY)
+    && $storedNew($state, 'newsandboxapp', NEW_SANDBOX_SHOP, LIVE_APP, NEW_LIVE_SHOP) && clean($state));
+
+foreach ($keyAnswers + ['answers 500, for the sandbox app' => [[500, $error('GrayMint.Common.Exceptions.ApiException')], 'unexpected_status (HTTP 500)']]
+    as $what => [$reply, $reason]) {
+    $mode  = str_ends_with($what, 'sandbox app') ? 'sandbox' : 'live';
+    $other = $mode === 'live' ? 'sandbox' : 'live';
+    $http  = [['POST', '/connections', 200, $answer()], ['PUT', '/event-subscription', 200, '{}'],
+        ['DELETE', '/api/shop-keys/current', 204, '', null, 'Bearer ' . $apps[$other][0]]];
+
+    if ($reply !== null) {
+        $http[] = ['DELETE', '/api/shop-keys/current', $reply[0], $reply[1], null, 'Bearer ' . $apps[$mode][0]];
+    }
+
+    $state          = $replace($http);
+    $replacements[] = $state;
+    check("the old $mode app's key, PaymentHood $what: the new connection stored and subscribed all the same", $storedNew($state)
+        && count(callsOf($state, 'DELETE')) === 2 && clean($state));
+    check("the administrator told it is connected, and that the old $mode app's key could not be confirmed retired, with its"
+        . " shop's page; nothing of the old $other app", $state['messages'] === [$connected, $keyWarning($mode, $apps[$mode][1], $apps[$mode][2])]);
+    check("the log has the old $mode app's line, with the status and the plugin's own reason, nothing of the answer",
+        count(logsWith($state, 'Connect: the old ' . $mode . ' app\'s events: stopped (HTTP 200); its key: ' . $reason . '. appId='
+        . $apps[$mode][1])) === 1 && $nothingOfTheAnswer($state));
+}
+
+$state          = $replace([['POST', '/connections', 200, $answer()], ['PUT', '/apps/' . LIVE_APP . '/', 500, '{}'],
+    ['PUT', '/event-subscription', 200, '{}'], $retired]);
+$replacements[] = $state;
+check('the old live shop\'s events not confirmed stopped, its key retired: the administrator told it is connected, and that'
+    . ' PaymentHood may still send the old live app\'s events, with its shop\'s page', $storedNew($state)
+    && $state['messages'] === [$connected, $eventsWarning('live', LIVE_APP, LIVE_SHOP)] && clean($state));
+
+$state          = $replace([['POST', '/connections', 200, $answer()], ['PUT', '/apps/newliveapp/', 500, '{}'],
+    ['PUT', '/event-subscription', 200, '{}'], ['DELETE', '/api/shop-keys/current', 204, '', null, 'Bearer ' . SANDBOX_KEY]]);
+$replacements[] = $state;
+check('an old key not confirmed retired, and the new live shop not subscribed: the connect\'s own error, then the warning',
+    $state['messages'] === [['message' => 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_EVENTS_FAILED(PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_MODE_LIVE)',
+        'type' => 'error'], $keyWarning('live', LIVE_APP, LIVE_SHOP)] && clean($state));
+
+$state          = $replace([['POST', '/connections', 200, $answer()], ['PUT', '/event-subscription', 200, '{}'], $retired],
+    ['connectionWriteFails' => true]);
+$replacements[] = $state;
+check('the new connection\'s store refused: no old shop\'s events ended, no old key retired, nothing subscribed; the old'
+    . ' connection kept, and the connect\'s own error alone', callsOf($state, 'DELETE') === [] && callsOf($state, 'PUT') === []
+    && $state['messages'] === [['message' => 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_CONNECT_STORE_ERROR', 'type' => 'error']] && clean($state));
+
+$state          = $replace([['POST', '/connections', 200, $answer([0 => ['apiKey' => LIVE_KEY]])], ['PUT', '/event-subscription', 200, '{}'],
+    $retired]);
+$replacements[] = $state;
+check('an old key the new connection holds again is never retired; the other old key is', $callsWith($state, 'DELETE', LIVE_KEY) === []
+    && count($callsWith($state, 'DELETE', SANDBOX_KEY)) === 1 && (storedConnection($state)['live_token'] ?? '') === LIVE_KEY
+    && clean($state));
+
+foreach ([
+    'PaymentHood cannot be reached'       => [],
+    'the code refused (403)'              => [['POST', '/connections', 403, '{}']],
+    'the code expired (401)'              => [['POST', '/connections', 401, '{}']],
+    'a fault of PaymentHood\'s (500)'      => [['POST', '/connections', 500, '{}']],
+    'an answer the plugin refuses'        => [['POST', '/connections', 200, $answer([1 => ['shopId' => null]])]],
+] as $what => $exchange) {
+    $state          = $replace(array_merge($exchange, [['PUT', '/event-subscription', 200, '{}'], $retired]));
+    $replacements[] = $state;
+    check("a connect in place of one held, $what: nothing ended or retired, the old connection kept as it is", callsOf($state, 'PUT') === []
+        && callsOf($state, 'DELETE') === [] && $state['dbWrites'] === [] && count($state['messages']) === 1
+        && $state['messages'][0]['type'] === 'error' && clean($state));
+}
+
+$state          = $replace([['POST', '/connections', 200, $answer()], ['PUT', '/event-subscription', 200, '{}'], $retired],
+    ['connection' => V1_CONNECTION]);
+$replacements[] = $state;
+check('a shop connected by tokens of v1, connected again: no token of v1 sent, none retired; the new connection as before',
+    callsOf($state, 'DELETE') === [] && $callsWith($state, 'PUT', V1_SANDBOX_TOKEN) === [] && $callsWith($state, 'PUT', V1_LIVE_TOKEN) === []
+    && count(callsOf($state, 'PUT')) === 2 && $state['messages'] === [$connected] && clean($state));
+
+$keyShown = array_filter($replacements, static function (array $state): bool {
+    $messages = json_encode($state['messages'], JSON_UNESCAPED_SLASHES);
+
+    foreach ([SANDBOX_KEY, LIVE_KEY, NEW_SANDBOX_KEY, NEW_LIVE_KEY, V1_SANDBOX_TOKEN, V1_LIVE_TOKEN, BODY_MARK] as $secret) {
+        if (str_contains($messages, $secret)) {
+            return true;
+        }
+    }
+
+    return false;
+});
+check('no message of a connect in place of one held holds a key or anything of an answer\'s body', $keyShown === []
+    && count($replacements) === 19);
+
+// A disconnect reads the connection once, at its start; ends each app's event subscription, then retires its key, as far as
+// PaymentHood can be told; and removes the stored connection only where it is still that one.
+$disconnect = static function (array $more) use ($admin, $actionQuery, $retired): array {
     return request($more + $admin + [
         'httpMethod'     => 'POST',
         'formTokenValid' => true,
         'query'          => $actionQuery + ['action' => 'disconnect'],
-        'http'           => [['PUT', '/event-subscription', 200, '{}']],
+        'http'           => [['PUT', '/event-subscription', 200, '{}'], $retired],
     ]);
 };
-$ended = static function (array $put, string $appId, string $shopId, string $key): bool {
-    return $put['url'] === 'https://console-api.paymenthood.com/api/apps/' . $appId . '/shops/' . $shopId . '/event-subscription'
-        && ($put['headers']['Authorization'] ?? '') === 'Bearer ' . $key && json_decode((string) $put['body'], true) === ['url' => null];
+$removed = static function (array $state): bool {
+    return count($state['dbWrites']) === 1 && in_array("`custom_data` = ''", $state['dbWrites'][0], true);
 };
-$cleared = static function (array $state): bool {
-    return count($state['dbWrites']) === 1 && in_array("`custom_data` = ''", $state['dbWrites'][0], true)
-        && $state['messages'] === [['message' => 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISCONNECT_SUCCESS', 'type' => 'message']];
+$told    = ['message' => 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISCONNECT_SUCCESS', 'type' => 'message'];
+$cleared = static function (array $state) use ($removed, $told): bool {
+    return $removed($state) && $state['messages'] === [$told];
 };
+$disconnects = [];
 
-$state = $disconnect([]);
-$puts  = callsOf($state, 'PUT');
+$state         = $disconnect([]);
+$disconnects[] = $state;
+$puts          = callsOf($state, 'PUT');
+$deletes       = callsOf($state, 'DELETE');
 check('a disconnect ends both apps\' event subscriptions, each with its own key and no address', count($puts) === 2
     && $ended($puts[0], SANDBOX_APP, SANDBOX_SHOP, SANDBOX_KEY) && $ended($puts[1], LIVE_APP, LIVE_SHOP, LIVE_KEY) && clean($state));
-check('and only then removes the stored connection', $cleared($state) && $state['dbWritesAt'] === [2]);
-$state = $disconnect(['http' => [['PUT', '/event-subscription', 500, '{}']]]);
-check('a subscription PaymentHood does not end: the connection is removed all the same', count(callsOf($state, 'PUT')) === 2
-    && $cleared($state) && clean($state));
-$state = $disconnect(['connection' => V1_CONNECTION, 'pluginParams' => ['sandbox' => '0', 'live_token' => V1_LIVE_TOKEN]]);
-check('a connection of tokens of v1: nothing to end; it is removed, and the params\' old one with it', callsOf($state, 'PUT') === []
-    && $cleared($state) && written($state, 'params') === ['sandbox' => '0'] && clean($state));
+check('then retires each app\'s key at PaymentHood: DELETE /api/shop-keys/current with that key alone as its bearer, JSON'
+    . ' accepted, no body, no redirect followed', count($deletes) === 2 && $retiring($deletes[0], SANDBOX_KEY)
+    && $retiring($deletes[1], LIVE_KEY));
+check('each key after its own app\'s subscription is ended', $at($state, 'PUT', SANDBOX_KEY) >= 0
+    && $at($state, 'PUT', SANDBOX_KEY) < $at($state, 'DELETE', SANDBOX_KEY)
+    && $at($state, 'PUT', LIVE_KEY) >= 0 && $at($state, 'PUT', LIVE_KEY) < $at($state, 'DELETE', LIVE_KEY));
+check('the events\' ends and the keys\' retires through curl or stream alone (never the socket transport, which follows a'
+    . ' redirect with the key), no redirect followed, 10 s at most', count($puts) === 2 && count($deletes) === 2
+    && $restricted($puts[0]) && $restricted($puts[1]) && $restricted($deletes[0]) && $restricted($deletes[1]));
+check('both confirmed (200, 204): only then is the stored connection removed, the administrator told as before, with no warning',
+    $cleared($state) && $state['dbWritesAt'] === [4]);
+check('the log has one line for each app, its events and its key, each with its HTTP status', count(logsWith($state,
+    'Disconnect: the sandbox app\'s events: stopped (HTTP 200); its key: retired (HTTP 204). appId=' . SANDBOX_APP)) === 1
+    && count(logsWith($state, 'Disconnect: the live app\'s events: stopped (HTTP 200); its key: retired (HTTP 204). appId=' . LIVE_APP)) === 1);
+
+foreach ($keyAnswers + ['answers 500, for the sandbox app' => [[500, $error('GrayMint.Common.Exceptions.ApiException')], 'unexpected_status (HTTP 500)']]
+    as $what => [$reply, $reason]) {
+    $mode  = str_ends_with($what, 'sandbox app') ? 'sandbox' : 'live';
+    $other = $mode === 'live' ? 'sandbox' : 'live';
+    $http  = [['PUT', '/event-subscription', 200, '{}'], ['DELETE', '/api/shop-keys/current', 204, '', null, 'Bearer ' . $apps[$other][0]]];
+
+    if ($reply !== null) {
+        $http[] = ['DELETE', '/api/shop-keys/current', $reply[0], $reply[1], null, 'Bearer ' . $apps[$mode][0]];
+    }
+
+    $state         = $disconnect(['http' => $http]);
+    $disconnects[] = $state;
+    check("the $mode app's key, PaymentHood $what: the connection is removed all the same", count(callsOf($state, 'DELETE')) === 2
+        && $removed($state) && clean($state));
+    check("the administrator is told the disconnect, and that the $mode app's key could not be confirmed retired, with its"
+        . " shop's page; nothing of the $other app", $state['messages'] === [$told, $keyWarning($mode, $apps[$mode][1], $apps[$mode][2])]);
+    check("the log has the $mode app's line, with the status and the plugin's own reason, nothing of the answer", count(logsWith($state,
+        'Disconnect: the ' . $mode . ' app\'s events: stopped (HTTP 200); its key: ' . $reason . '. appId=' . $apps[$mode][1])) === 1
+        && count(logsWith($state, 'Disconnect: the ' . $other . ' app\'s events: stopped (HTTP 200); its key: retired (HTTP 204).')) === 1
+        && $nothingOfTheAnswer($state));
+}
+
+foreach ([
+    'answers 500'                    => [[500, problem(500, 'internalError', BODY_MARK)], 'unexpected_status (HTTP 500)'],
+    'answers 401'                    => [[401, $error('AuthenticationException')], 'refused (HTTP 401)'],
+    'cannot be reached'              => [null, 'unreachable'],
+] as $what => [$reply, $reason]) {
+    $http = [['PUT', '/event-subscription', 200, '{}', null, 'Bearer ' . SANDBOX_KEY], $retired];
+
+    if ($reply !== null) {
+        $http[] = ['PUT', '/event-subscription', $reply[0], $reply[1], null, 'Bearer ' . LIVE_KEY];
+    }
+
+    $state         = $disconnect(['http' => $http]);
+    $disconnects[] = $state;
+    check("the live app's events' end, PaymentHood $what, its key retired: removed all the same, and the administrator told"
+        . ' that PaymentHood may still send the live app\'s events, with its shop\'s page', $removed($state)
+        && $state['messages'] === [$told, $eventsWarning('live', LIVE_APP, LIVE_SHOP)] && count(logsWith($state,
+        'Disconnect: the live app\'s events: ' . $reason . '; its key: retired (HTTP 204). appId=' . LIVE_APP)) === 1
+        && $nothingOfTheAnswer($state) && clean($state));
+}
+
+$state         = $disconnect(['http' => [['PUT', '/event-subscription', 200, '{}'], ['DELETE', '/api/shop-keys/current', 503, '']]]);
+$disconnects[] = $state;
+check('neither key confirmed retired: the connection is removed all the same, and a warning for each app', $removed($state)
+    && $state['messages'] === [$told, $keyWarning('sandbox', SANDBOX_APP, SANDBOX_SHOP), $keyWarning('live', LIVE_APP, LIVE_SHOP)]
+    && clean($state));
+
+$state         = $disconnect(['http' => [['PUT', '/event-subscription', 500, '{}'], $retired]]);
+$disconnects[] = $state;
+check('subscriptions PaymentHood does not end: the connection is removed all the same, and a warning of each app\'s events',
+    count(callsOf($state, 'PUT')) === 2 && $removed($state) && $state['messages'] === [$told,
+    $eventsWarning('sandbox', SANDBOX_APP, SANDBOX_SHOP), $eventsWarning('live', LIVE_APP, LIVE_SHOP)] && clean($state));
+
+$state         = $disconnect(['connection' => ['live_shop_id' => ''] + CONNECTION]);
+$disconnects[] = $state;
+check('an app whose shop the plugin does not hold: no events\' end sent, its key retired all the same, and the warning that'
+    . ' its events may still come, linking the console\'s apps', count(callsOf($state, 'PUT')) === 1 && count(callsOf($state, 'DELETE')) === 2
+    && $removed($state) && $state['messages'] === [$told, $eventsWarning('live', LIVE_APP, '')] && count(logsWith($state,
+    'Disconnect: the live app\'s events: no_shop_id; its key: retired (HTTP 204). appId=' . LIVE_APP)) === 1 && clean($state));
+
+$state         = $disconnect(['connection' => ['live_shop_id' => ''] + CONNECTION, 'http' => [['PUT', '/event-subscription', 200, '{}'],
+    ['DELETE', '/api/shop-keys/current', 204, '', null, 'Bearer ' . SANDBOX_KEY]]]);
+$disconnects[] = $state;
+check('and its key not confirmed retired either: both warnings, linking the console\'s apps', $removed($state)
+    && $state['messages'] === [$told, $eventsWarning('live', LIVE_APP, ''), $keyWarning('live', LIVE_APP, '')] && clean($state));
+
+$state         = $disconnect(['connection' => ['live_app_id' => ''] + CONNECTION]);
+$disconnects[] = $state;
+check('a key of v2 whose app the plugin does not hold: retired with the key alone, no events\' end sent, and the warning of its'
+    . ' events, linking the console\'s apps', count($callsWith($state, 'DELETE', LIVE_KEY)) === 1 && $callsWith($state, 'PUT', LIVE_KEY) === []
+    && $removed($state) && $state['messages'] === [$told, $eventsWarning('live', '', LIVE_SHOP)] && count(logsWith($state,
+    'Disconnect: the live app\'s events: no_app_id; its key: retired (HTTP 204). appId=')) === 1 && clean($state));
+
+$wrongSlot     = 'ph_live_QSBsaXZlIGtleSBpbiB0aGUgc2FuZGJveCBzbG90';
+$state         = $disconnect(['connection' => ['sandbox_token' => $wrongSlot] + CONNECTION, 'http' => [['PUT', '/event-subscription', 200, '{}'],
+    ['DELETE', '/api/shop-keys/current', 204, '', null, 'Bearer ' . LIVE_KEY]]]);
+$disconnects[] = $state;
+check('a key of v2 in the other mode\'s place: retired all the same, its warning named by its own mode (Live), with its place\'s'
+    . ' shop page', count($callsWith($state, 'DELETE', $wrongSlot)) === 1 && $removed($state)
+    && $state['messages'] === [$told, $keyWarning('live', SANDBOX_APP, SANDBOX_SHOP)] && clean($state));
+
+$state         = $disconnect(['transports' => ['socket']]);
+$disconnects[] = $state;
+check('a server with neither curl nor stream: no events\' end and no retire sent (never through the socket transport), the'
+    . ' connection removed, and both warnings for each app', $state['httpCalls'] === [] && $removed($state)
+    && $state['messages'] === [$told, $eventsWarning('sandbox', SANDBOX_APP, SANDBOX_SHOP), $keyWarning('sandbox', SANDBOX_APP, SANDBOX_SHOP),
+        $eventsWarning('live', LIVE_APP, LIVE_SHOP), $keyWarning('live', LIVE_APP, LIVE_SHOP)]
+    && count(logsWith($state, 'Disconnect: the live app\'s events: unreachable; its key: unreachable. appId=' . LIVE_APP)) === 1
+    && $nothingOfTheAnswer($state) && clean($state));
+
+$state         = $disconnect(['http' => [['PUT', '/event-subscription', 200, '{}'],
+    ['DELETE', '/api/shop-keys/current', 503, '', null, 'Bearer ' . LIVE_KEY, NEWER_CONNECTION], $retired]]);
+$disconnects[] = $state;
+check('a reconnect saved while the disconnect\'s calls were on their way: kept, not removed; the administrator told so, with'
+    . ' the warnings of the connection disconnected', $state['dbWrites'] === []
+    && $state['messages'] === [['message' => 'PLG_J2COMMERCE_PAYMENT_PAYMENTHOOD_DISCONNECT_NEWER_KEPT', 'type' => 'warning'],
+        $keyWarning('live', LIVE_APP, LIVE_SHOP)] && clean($state));
+
+$state         = $disconnect(['http' => [['PUT', '/event-subscription', 200, '{}'],
+    ['DELETE', '/api/shop-keys/current', 204, '', null, 'Bearer ' . SANDBOX_KEY, NEWER_CONNECTION], $retired]]);
+$disconnects[] = $state;
+check('every call made with the connection as read at the start: one saved during the first app\'s calls changes none of the'
+    . ' second\'s', count($callsWith($state, 'PUT', LIVE_KEY)) === 1 && count($callsWith($state, 'DELETE', LIVE_KEY)) === 1
+    && $callsWith($state, 'DELETE', NEW_LIVE_KEY) === [] && $callsWith($state, 'PUT', NEW_LIVE_KEY) === [] && clean($state));
+
+$state         = $disconnect(['connection' => V1_CONNECTION, 'pluginParams' => ['sandbox' => '0', 'live_token' => V1_LIVE_TOKEN]]);
+$disconnects[] = $state;
+check('a connection of tokens of v1: nothing to end or retire, no token of v1 sent; it is removed, and the params\' old one with it',
+    callsOf($state, 'PUT') === [] && callsOf($state, 'DELETE') === [] && $cleared($state)
+    && written($state, 'params') === ['sandbox' => '0'] && clean($state));
+
+$keyShown = array_filter($disconnects, static function (array $state): bool {
+    $messages = json_encode($state['messages'], JSON_UNESCAPED_SLASHES);
+
+    return str_contains($messages, SANDBOX_KEY) || str_contains($messages, LIVE_KEY) || str_contains($messages, BODY_MARK);
+});
+check('no message of a disconnect holds a key or anything of an answer\'s body', $keyShown === [] && count($disconnects) === 20);
 
 // ---------------------------------------------------------------------------------------------------------------------
 section('The administrator\'s pages: the settings card\'s setup, and the order card\'s link to the payment');
@@ -2267,16 +2734,107 @@ check('the refusal\'s line has the id\'s digits alone too', refused($state, '')
     && logsWith($state, 'Buyer pay refused') === ['Buyer pay refused - no such order. orderId=' . ORDER_A] && preg_grep('/[\r\n]/', $state['logs']) === []);
 
 // ---------------------------------------------------------------------------------------------------------------------
+section('Every call that carries the shop\'s key: curl or stream alone, no redirect followed');
+
+// A server without curl, where Joomla's own order takes its socket transport, which follows a redirect with the request's
+// headers, the key among them.
+$socketFirst = ['socket', 'stream'];
+$guardedCall = static fn (array $call): bool => $call['transports'] === ['curl', 'stream'] && $call['followsRedirects'] === false
+    && $call['transport'] !== 'socket';
+
+$state = pay(['order_id' => ORDER_A, 'ph_proof' => proof(ORDER_A)], ['http' => checkoutAnswers(), 'transports' => $socketFirst]);
+check('the pay action on a server whose default is the socket transport: the payment\'s create and its checkout session through'
+    . ' stream, no redirect followed, and the buyer sent to PaymentHood as before', count($state['httpCalls']) === 2
+    && array_filter($state['httpCalls'], $guardedCall) === $state['httpCalls'] && redirectOf($state) === SESSION_URL && clean($state));
+$state = buyerPage(pageQuery(), ['orders' => recorded(4), 'transports' => $socketFirst]);
+check('the result page on that server: the payment read through stream, no redirect followed, the order settled as before',
+    $state['httpCalls'] !== [] && array_filter($state['httpCalls'], $guardedCall) === $state['httpCalls'] && stateOf($state, ORDER_A) === 1
+    && clean($state));
+$state = options([], null, ['transports' => $socketFirst]);
+check('the checkout\'s gateways read on that server through stream, no redirect followed, the method offered as before',
+    count($state['httpCalls']) === 1 && $guardedCall($state['httpCalls'][0]) && clean($state));
+
+$state = pay(['order_id' => ORDER_A, 'ph_proof' => proof(ORDER_A)], ['http' => [['POST', '/v2/apps/' . SANDBOX_APP . '/payments', 302, '']]]);
+$made  = callTo($state, 'POST', '/v2/apps/' . SANDBOX_APP . '/payments') ?? [];
+check('a payment\'s create answered by a redirect (302): not followed, and the payment could not be started, as for a refusal',
+    ($made['followsRedirects'] ?? null) === false && count($state['httpCalls']) === 1
+    && (queryOf(redirectOf($state))['ph_error'] ?? '') === 'create_failed' && clean($state));
+$state = buyerPage(pageQuery(), ['orders' => recorded(4), 'http' => [['GET', '/payments/' . PAYMENT_ID, 302, '']]]);
+$read  = callTo($state, 'GET', '/payments/' . PAYMENT_ID) ?? [];
+check('a payment\'s read answered by a redirect (302): not followed, and the order left as it is, as for an answer that tells'
+    . ' nothing', ($read['followsRedirects'] ?? null) === false && count($state['httpCalls']) === 1 && stateOf($state, ORDER_A) === 4
+    && clean($state));
+
+// Every public call of the client, each with arguments of its types, every request answered: each request that carries a key
+// (or a connect's code) takes the guarded path, so a call added later can't slip past it.
+$client = new \J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ApiClient('https://console-api.paymenthood.com',
+    'https://merchant-api.paymenthood.com', SANDBOX_APP, SANDBOX_KEY, static fn () => null);
+$order  = (object) ['order_id' => ORDER_A, 'user_id' => 0, 'user_email' => 'buyer.a@example.com'];
+$sent   = [];
+
+World::$httpTransports = $socketFirst;
+World::$httpAnswers    = [['GET', '', 200, '{}'], ['POST', '', 200, '{}'], ['PUT', '', 200, '{}'], ['DELETE', '', 204, '']];
+
+foreach ((new \ReflectionClass($client))->getMethods(\ReflectionMethod::IS_PUBLIC) as $method) {
+    if ($method->isStatic() || $method->isConstructor()) {
+        continue;
+    }
+
+    $arguments = array_map(static function (\ReflectionParameter $parameter) use ($order) {
+        return match (ltrim((string) $parameter->getType(), '?')) {
+            'object' => $order,
+            'float'  => 25.0,
+            'int'    => 1,
+            'array'  => [],
+            default  => 'x' . $parameter->getPosition(),
+        };
+    }, $method->getParameters());
+
+    World::$httpCalls = [];
+    $method->invokeArgs($client, $arguments);
+
+    foreach (World::$httpCalls as $call) {
+        $sent[] = ['call' => $method->getName()] + $call;
+    }
+}
+
+World::$httpTransports = ['curl', 'socket', 'stream'];
+World::$httpAnswers    = [];
+$keyed     = array_filter($sent, static fn (array $call): bool => isset($call['headers']['Authorization']));
+$keyedBy   = array_values(array_unique(array_column($keyed, 'call')));
+$anonymous = array_values(array_unique(array_column(array_filter($sent, static fn (array $call): bool
+    => !isset($call['headers']['Authorization'])), 'call')));
+check(sprintf('every request of the client that carries a key or a code, from each of its public calls (%s): curl or stream'
+    . ' alone, no redirect followed, never the socket transport; only %s send none', implode(', ', $keyedBy), implode(', ', $anonymous)),
+    count($keyedBy) >= 9 && array_filter($keyed, $guardedCall) === $keyed);
+
+$keyedCalls = array_filter($calls, static fn (array $call): bool => isset($call['headers']['Authorization']));
+check(sprintf('every call that carries a key or a code, in every check above (%d calls): curl or stream alone, no redirect followed',
+    count($keyedCalls)), count($keyedCalls) > 300 && array_filter($keyedCalls, $guardedCall) === $keyedCalls);
+
+// ---------------------------------------------------------------------------------------------------------------------
 section('Every call to PaymentHood has its timeouts, and nothing secret is written to the log');
 
 $merchantCalls = array_filter($calls, static function (array $call): bool {
     return str_starts_with($call['url'], 'https://merchant-api.paymenthood.com/') || str_starts_with($call['url'], 'https://console-api.paymenthood.com/');
 });
-$timed = array_filter($merchantCalls, static function (array $call): bool {
-    return $call['timeout'] === 30 && in_array($call['connectTimeout'], [10, 'no curl'], true);
+// The retirement's calls (an events' end, a key's retire) wait 10 s at most; every other call 30 s.
+$retiringCall = static fn (array $call): bool => $call['method'] === 'DELETE'
+    || ($call['method'] === 'PUT' && json_decode((string) $call['body'], true) === ['url' => null]);
+$timed = array_filter($merchantCalls, static function (array $call) use ($retiringCall): bool {
+    return $call['timeout'] === ($retiringCall($call) ? 10 : 30) && in_array($call['connectTimeout'], [10, 'no curl'], true);
 });
-check(sprintf('every call has a 10 s connect timeout and a 30 s total (%d calls)', count($merchantCalls)),
-    count($merchantCalls) > 50 && count($timed) === count($merchantCalls));
+check(sprintf('every call has a 10 s connect timeout, and a 30 s total, the retirement\'s 10 s (%d calls, %d of them the'
+    . ' retirement\'s)', count($merchantCalls), count(array_filter($merchantCalls, $retiringCall))),
+    count($merchantCalls) > 50 && count(array_filter($merchantCalls, $retiringCall)) > 40 && count($timed) === count($merchantCalls));
+
+// Every call that carries a key to the console API (an event subscription, its end, a key's retire) goes through curl or
+// stream alone and follows no redirect: Joomla's socket transport follows one with the request's headers.
+$keyCalls = array_filter($calls, static fn (array $call): bool => str_contains($call['url'], '/event-subscription')
+    || str_contains($call['url'], '/api/shop-keys/'));
+check(sprintf('every event subscription, its end and every key\'s retire: curl or stream alone, no redirect followed (%d calls)',
+    count($keyCalls)), count($keyCalls) > 60 && array_filter($keyCalls, static fn (array $call): bool => $call['transports'] !== ['curl', 'stream']
+    || $call['followsRedirects'] !== false) === []);
 
 // What the log may keep of a text from outside (a problem's detail, a transport error).
 $redact = static fn (string $text): string => \J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ApiClient::redact($text);
@@ -2315,7 +2873,7 @@ $secrets = [SANDBOX_SIGNING_SECRET, LIVE_SIGNING_SECRET, substr(SANDBOX_SIGNING_
     SANDBOX_TOKEN, LIVE_TOKEN, SANDBOX_KEY, LIVE_KEY, V1_SANDBOX_TOKEN, V1_LIVE_TOKEN, SITE_SECRET, TOKEN_A, TOKEN_B, TOKEN_C,
     NEW_SANDBOX_KEY, NEW_LIVE_KEY, NEW_SANDBOX_SECRET, NEW_LIVE_SECRET, CODE, VERIFIER, SESSION_URL, 'the-payers-secret-link',
     $hook, 'msg_2Kx9Qp7Lm3VtW8sN', 'msg_fromgetallheaders', 'SECRETKEY0123456789', 'token=abc', 'a1b2c3d4e5f6a7b8c9d0',
-    'SECRET123', 'abc.def',
+    'SECRET123', 'abc.def', BODY_MARK,
     proof(ORDER_A), proof(ORDER_B), proof(ORDER_C), proof(ORDER_A, TOKEN_A, ''), proof(ORDER_A, ''), WRONG_PROOF, j2commerceHash(ORDER_A)];
 $found = [];
 

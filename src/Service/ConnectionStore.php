@@ -115,14 +115,33 @@ final class ConnectionStore
         $this->write($row['data'], $this->withoutLegacyParams($row['params']));
     }
 
-    /** Remove the stored connection, and what versions before 1.1.0 left of one in the params, in one statement. */
-    public function clear(): void
+    /**
+     * Remove the stored connection, and what versions before 1.1.0 left of one in the params, in one statement; only where
+     * it is still the one given (the same apps and keys), read again here: a disconnect's calls to PaymentHood take time,
+     * and a connect finished meanwhile is never removed by it.
+     *
+     * @param array<string, string> $connection The connection as load() gave it before.
+     *
+     * @return bool Whether it was removed; false where another is stored in its place, which is kept.
+     */
+    public function clearIfStill(array $connection): bool
     {
-        $row = $this->read();
+        $row    = $this->read();
+        $stored = $row['data'][self::DATA_KEY] ?? null;
+
+        foreach (['sandbox_app_id', 'sandbox_token', 'live_app_id', 'live_token'] as $field) {
+            $now = is_array($stored) && is_string($stored[$field] ?? null) ? $stored[$field] : '';
+
+            if ($now !== ($connection[$field] ?? '')) {
+                return false;
+            }
+        }
 
         unset($row['data'][self::DATA_KEY]);
 
         $this->write($row['data'], $this->withoutLegacyParams($row['params']));
+
+        return true;
     }
 
     /** The params without the legacy ones; null where there were none, so the params are left as they are. */
