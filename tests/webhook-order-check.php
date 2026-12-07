@@ -779,16 +779,24 @@ foreach ([
     'no webhook-id'                                            => [array_diff_key(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), ['HTTP_WEBHOOK_ID' => 1]), $hook, 'missing'],
     'a timestamp that is no number'                            => [['HTTP_WEBHOOK_TIMESTAMP' => 'yesterday'] + signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, 'malformed'],
     'a signature of another version alone'                     => [['HTTP_WEBHOOK_SIGNATURE' => 'v2,' . base64_encode(str_repeat('x', 32))] + signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, 'malformed'],
-    'signed 400 s ago'                                         => [signedHeaders(SANDBOX_SIGNING_SECRET, $hook, time() - 400), $hook, 'outside_window'],
-    'signed 400 s ahead'                                       => [signedHeaders(SANDBOX_SIGNING_SECRET, $hook, time() + 400), $hook, 'outside_window'],
+    // signed when the case runs, not when this list is built: the seconds the cases ahead take never reach its difference
+    'signed 400 s ago'                                         => [-400, $hook, 'outside_window'],
+    'signed 400 s ahead'                                       => [400, $hook, 'outside_window'],
 ] as $what => [$server, $sent, $reason]) {
+    $offset = is_int($server) ? $server : 0;
+    if (is_int($server)) {
+        $server = signedHeaders(SANDBOX_SIGNING_SECRET, $hook, time() + $offset);
+    }
+
     $state = webhook($server, $sent);
     check("$what: refused (401, $reason) before any payment is read or any order looked at", refusedWebhook($state, $reason));
 
     if ($reason === 'outside_window') {
         $line = logsWith($state, 'Webhook rejected - signature')[0] ?? '';
+        // now minus the signed time, with its sign: 400 for a signature 400 s old, -400 for one 400 s ahead, within a few
+        // seconds of the case's own run
         check("$what: the log line tells the clock difference", preg_match('/minus the signed time is (-?\d+) s/', $line, $match) === 1
-            && abs(abs((int) $match[1]) - 400) <= 2);
+            && abs((int) $match[1] + $offset) <= 5);
     }
 
     if ($reason === 'mismatch') {
