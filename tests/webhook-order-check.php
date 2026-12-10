@@ -9,6 +9,8 @@
 // each case gives. So these check the plugin's own decisions, and not what Joomla and J2Commerce do around them:
 // com_ajax, checkout.confirmPayment and its own gate for a gateway's return, the session.
 
+use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ApiClient;
+use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\CurrencyDecimals;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\OrderProof;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\WebhookSignature;
 use PaymenthoodChecks\World;
@@ -26,6 +28,7 @@ define('JPATH_ROOT', __DIR__ . '/no-site-here');
 require __DIR__ . '/support/fake-joomla.php';
 require __DIR__ . '/../src/Helper/AssetVersion.php';
 require __DIR__ . '/../src/Service/ConnectionStore.php';
+require __DIR__ . '/../src/Service/CurrencyDecimals.php';
 require __DIR__ . '/../src/Service/ApiClient.php';
 require __DIR__ . '/../src/Service/OrderProof.php';
 require __DIR__ . '/../src/Service/WebhookSignature.php';
@@ -1987,6 +1990,249 @@ foreach ([1 => 'confirmed', 7 => 'shipped'] as $status => $name) {
 $state = pay(['order_id' => ORDER_A, 'ph_proof' => proof(ORDER_A)], ['orders' => orders(6), 'http' => checkoutAnswers()]);
 check('an order its buyer cancelled may still be paid, and stays cancelled until it is: never back to pending',
     redirectOf($state) === SESSION_URL && stateOf($state, ORDER_A) === 6 && recordOfA($state)[0] === PAYMENT_ID && clean($state));
+
+// ---------------------------------------------------------------------------------------------------------------------
+section('Money in its currency\'s own decimals, as PaymentHood takes and writes it (CurrencyDecimals, ISO 4217)');
+
+/** The orders, order A's total and currency the ones given, as J2Commerce keeps a total: with five decimals. */
+function ordersIn(string $currency, string $total, int $stateOfA = 5, ?array $orders = null): array
+{
+    $orders = $orders ?? orders($stateOfA);
+
+    $orders[ORDER_A]['currency_code'] = $currency;
+    $orders[ORDER_A]['order_total']   = $total;
+
+    return $orders;
+}
+
+check('the decimals are ISO 4217\'s, as PaymentHood\'s table has them: JPY and KRW none, USD and EUR two, KWD three, CLF'
+    . ' four, a code it does not name two, in any case', CurrencyDecimals::of('JPY') === 0 && CurrencyDecimals::of('KRW') === 0
+    && CurrencyDecimals::of('USD') === 2 && CurrencyDecimals::of('EUR') === 2 && CurrencyDecimals::of('KWD') === 3
+    && CurrencyDecimals::of('CLF') === 4 && CurrencyDecimals::of('XYZ') === 2 && CurrencyDecimals::of(' jpy ') === 0);
+
+foreach ([
+    ['1234.00000', 'JPY', '1234'],
+    [1234.0, 'JPY', '1234'],
+    [1233.9999999999998, 'JPY', '1234'],
+    ['12.50000', 'USD', '12.50'],
+    [12.5, 'USD', '12.50'],
+    [25, 'USD', '25.00'],
+    [0.1 + 0.2, 'USD', '0.30'],
+    ['1.50000', 'KWD', '1.500'],
+    ['2.5', 'CLF', '2.5000'],
+    ['1234.56000', 'JPY', '1235'],
+    ['1234.49999', 'JPY', '1234'],
+    ['12.34500', 'USD', '12.35'],
+    ['999.99500', 'USD', '1000.00'],
+    [100000000.01, 'USD', '100000000.01'],
+    ['123456789012345678.99', 'USD', '123456789012345678.99'],
+    [1.4999999994, 'JPY', '1'],
+] as [$amount, $currency, $text]) {
+    check(var_export($amount, true) . " $currency is written \"$text\"" . match ($text) {
+        '1235', '1234', '12.35', '1000.00' => ': rounded once, half up, to its currency\'s decimals, as J2Commerce shows it',
+        '100000000.01', '123456789012345678.99' => ': a large amount with no float\'s noise',
+        '1'                                => ': rounded once, never first to other decimals',
+        default                            => '',
+    }, CurrencyDecimals::format($amount, $currency) === $text);
+}
+
+check('an amount PaymentHood writes is read in its currency\'s minor unit: "1234" JPY 1234, "12.50" USD 1250, "1.500" KWD 1500',
+    ApiClient::minorUnits(['value' => '1234', 'currency' => 'JPY']) === 1234
+    && ApiClient::minorUnits(['value' => '12.50', 'currency' => 'USD']) === 1250
+    && ApiClient::minorUnits(['value' => '1.500', 'currency' => 'KWD']) === 1500
+    && CurrencyDecimals::minorUnits('1234.00000', 'JPY') === 1234);
+check('and one that is no amount of its currency is none: a fraction of a yen, no number, no value',
+    ApiClient::minorUnits(['value' => '1234.5', 'currency' => 'JPY']) === null
+    && ApiClient::minorUnits(['value' => 'abc', 'currency' => 'USD']) === null && ApiClient::minorUnits(['currency' => 'USD']) === null
+    && ApiClient::minorUnits(null) === null);
+check('nor one PaymentHood never writes: "1234.00" of JPY, "1e3", a number, a sign, or one past PHP_INT_MAX in minor units',
+    ApiClient::minorUnits(['value' => '1234.00', 'currency' => 'JPY']) === null
+    && ApiClient::minorUnits(['value' => '1e3', 'currency' => 'JPY']) === null
+    && ApiClient::minorUnits(['value' => 1234, 'currency' => 'JPY']) === null
+    && ApiClient::minorUnits(['value' => '-12.50', 'currency' => 'USD']) === null
+    && ApiClient::minorUnits(['value' => '92233720368547758.08', 'currency' => 'USD']) === null
+    && ApiClient::minorUnits(['value' => '92233720368547758.07', 'currency' => 'USD']) === PHP_INT_MAX);
+check('a buyer reads an amount in its currency\'s decimals, its thousands grouped: "1,234" yen, "1,234.50" dollars',
+    CurrencyDecimals::display('1234.00000', 'JPY') === '1,234' && CurrencyDecimals::display(1234.5, 'USD') === '1,234.50');
+
+foreach ([
+    'a yen order of 1234.00000'    => ['JPY', '1234.00000', '1234'],
+    'a dollar order of 12.50000'   => ['USD', '12.50000', '12.50'],
+    'a dinar order of 1.50000 KWD' => ['KWD', '1.50000', '1.500'],
+] as $what => [$currency, $total, $value]) {
+    $state = pay(payQuery(), ['orders' => ordersIn($currency, $total), 'http' => checkoutAnswers()]);
+    $sent  = json_decode((string) (callTo($state, 'POST', '/v2/apps/' . SANDBOX_APP . '/payments')['body'] ?? ''), true);
+    check("$what: the payment asks \"$value\" $currency, in its currency's own decimals, and the buyer goes to pay it",
+        ($sent['amount'] ?? null) === ['value' => $value, 'currency' => $currency] && redirectOf($state) === SESSION_URL
+        && recordOfA($state)[0] === PAYMENT_ID && clean($state));
+}
+
+$state = pay(payQuery(), ['orders' => ordersIn('JPY', '1234.56000'), 'http' => checkoutAnswers()]);
+$sent  = json_decode((string) (callTo($state, 'POST', '/v2/apps/' . SANDBOX_APP . '/payments')['body'] ?? ''), true);
+check('a yen order whose total has a fraction (a tax\'s): asked as J2Commerce shows it, rounded half up to "1235", and the'
+    . ' buyer goes to pay it', ($sent['amount'] ?? null) === ['value' => '1235', 'currency' => 'JPY']
+    && redirectOf($state) === SESSION_URL && recordOfA($state)[0] === PAYMENT_ID && clean($state));
+
+$refusal = [400, problem(400, 'invalidRequest', 'The amount is above the gateway\'s limit.')];
+$state   = pay(payQuery(), ['orders' => ordersIn('JPY', '1234.00000'), 'http' => checkoutAnswers($refusal)]);
+check('a yen payment PaymentHood refuses: the buyer\'s payment error, its reason in the log as an error, and nothing is recorded',
+    queryOf(redirectOf($state)) === pageQuery('display', 'create_failed') && !asked($state, 'POST', '/checkout-sessions')
+    && recordOfA($state) === ['', '', ''] && stateOf($state, ORDER_A) === 5
+    && str_contains(errorsWith($state, 'No payment made (refused)')[0] ?? '', 'above the gateway') && clean($state));
+
+$state = pay(payQuery(), ['orders' => ordersIn('JPY', '1234.00000'), 'http' => array_merge(checkoutAnswers($conflict),
+    [['GET', 'referenceId=' . ORDER_A, 200, listJson(payment(['amount' => ['value' => '1234', 'currency' => 'JPY']] + OPEN))]])]);
+check('a yen order whose reference holds a payment of "1234" JPY: its amount, so the order\'s own, gone on with',
+    redirectOf($state) === SESSION_URL && recordOfA($state)[0] === PAYMENT_ID && clean($state));
+
+$yen    = ['amount' => ['value' => '1234', 'currency' => 'JPY'], 'capturedAmount' => ['value' => '1234', 'currency' => 'JPY'], 'fees' => null];
+$dinars = ['amount' => ['value' => '1.500', 'currency' => 'KWD'], 'capturedAmount' => ['value' => '1.500', 'currency' => 'KWD'], 'fees' => null];
+foreach ([
+    'captured "1234" JPY, the order\'s total 1234.00000 JPY: paid'
+        => [ordersIn('JPY', '1234.00000', 4), $yen, 1, 'changed', 'captured 1234 JPY'],
+    'captured "1233" JPY: less than the order\'s total, unchanged'
+        => [ordersIn('JPY', '1234.00000', 4), ['capturedAmount' => ['value' => '1233', 'currency' => 'JPY']] + $yen, 4, 'skipped', ''],
+    'captured "1234" JPY of an order of 1234.56000 JPY, which is 1235 yen: less, unchanged'
+        => [ordersIn('JPY', '1234.56000', 4), $yen, 4, 'skipped', ''],
+    'captured "1235" JPY of an order of 1234.56000 JPY: paid'
+        => [ordersIn('JPY', '1234.56000', 4), ['amount' => ['value' => '1235', 'currency' => 'JPY'],
+            'capturedAmount' => ['value' => '1235', 'currency' => 'JPY']] + $yen, 1, 'changed', 'captured 1235 JPY'],
+    'captured "1234.00" JPY, as PaymentHood never writes yen: unchanged'
+        => [ordersIn('JPY', '1234.00000', 4), ['capturedAmount' => ['value' => '1234.00', 'currency' => 'JPY']] + $yen, 4, 'skipped', ''],
+    'captured "1.500" KWD, the order\'s total 1.50000 KWD: paid'
+        => [ordersIn('KWD', '1.50000', 4), $dinars, 1, 'changed', 'captured 1.500 KWD'],
+    'captured "1.499" KWD, a fils less than the order\'s total: unchanged'
+        => [ordersIn('KWD', '1.50000', 4), ['capturedAmount' => ['value' => '1.499', 'currency' => 'KWD']] + $dinars, 4, 'skipped', ''],
+    'refunded "1234" of "1234" JPY captured: refunded in whole, the failed status'
+        => [ordersIn('JPY', '1234.00000', 1, recorded(1)), ['refundedAmount' => ['value' => '1234', 'currency' => 'JPY'],
+            'readyForFulfillment' => false] + $yen, 3, 'changed', 'captured 1234 JPY, refunded 1234 JPY'],
+    'refunded "234" of "1234" JPY captured: a part, a note in the order\'s history'
+        => [ordersIn('JPY', '1234.00000', 1, recorded(1)), ['refundedAmount' => ['value' => '234', 'currency' => 'JPY'],
+            'readyForFulfillment' => false] + $yen, 1, 'noted', 'captured 1234 JPY, refunded 234 JPY'],
+] as $what => [$orders, $changes, $to, $result, $summary]) {
+    $state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => $orders,
+        'http' => [['GET', '/payments/' . PAYMENT_ID, 200, paymentJson($changes)]]]);
+    check("$what ($result)", $state['status'] === 200 && stateOf($state, ORDER_A) === $to
+        && (json_decode($state['output'], true)['result'] ?? null) === $result
+        && ($result === 'skipped' ? $state['orderWrites'] === [] : recordOfA($state) === [PAYMENT_ID, SANDBOX_APP, $summary])
+        && clean($state));
+}
+
+$state = buyerPage(pageQuery(), ['orders' => ordersIn('JPY', '1234.00000', 4), 'http' => paymentAnswers($yen)]);
+$card  = (string) (layout($state, 'postpayment')['confirmation_card'] ?? '');
+check('the yen order\'s return: "1234" JPY read back settles it, and the page shows ¥1,234, never 1,234.00',
+    stateOf($state, ORDER_A) === 1 && str_contains($card, '<p class="phrc-amt">&yen;1,234</p>') && !str_contains($card, '1,234.00')
+    && clean($state));
+$state = buyerPage(pageQuery(), ['orders' => ordersIn('SEK', '100.00000', 4), 'http' => paymentAnswers(['amount'
+    => ['value' => '100.00', 'currency' => 'SEK'], 'capturedAmount' => ['value' => '100.00', 'currency' => 'SEK'], 'fees' => null])]);
+$card  = (string) (layout($state, 'postpayment')['confirmation_card'] ?? '');
+check('a krona order\'s page shows 100.00 and its code, with no dollar sign', stateOf($state, ORDER_A) === 1
+    && str_contains($card, '<p class="phrc-amt">100.00</p>') && str_contains($card, '<p class="phrc-cur">SEK</p>') && clean($state));
+
+$state = request([
+    'method'    => 'onPrePayment',
+    'eventName' => 'onJ2CommercePrePayment',
+    'arguments' => [ELEMENT, ['order_id' => ORDER_A, 'orderpayment_amount' => 1234.0]],
+    'orders'    => ordersIn('JPY', '1234.00000'),
+    'http'      => [['GET', '/payment-profiles?currency=JPY', 200, json_encode([profile('Stripe', 'CreditCard')])],
+        ['GET', 'payment-checkout-methods', 200, '[{"checkoutMethod":"CreditCard"}]']],
+]);
+check('the yen order\'s pay button says 1,234 JPY, never 1,234.00', str_contains((string) (layout($state, 'prepayment')['html']
+    ?? ''), ' - 1,234 JPY</a>') && clean($state));
+
+// J2Commerce keeps an order's money in the store's base currency, with the rate to the order's currency (currency_value):
+// the buyer is asked, and shown, the total converted at that rate, in the order's currency's decimals.
+foreach ([
+    [10, 150.0, 'JPY', '1500'],
+    ['10.00000', 0.9234, 'EUR', '9.23'],
+    ['25.00000', 0.9234, 'EUR', '23.09'],
+    ['10.00000', 0.375, 'KWD', '3.750'],
+    ['1234.56000', 1.0, 'JPY', '1235'],
+    ['1.50003', 0.99998, 'JPY', '1'],
+    ['25.00000', 0.0, 'USD', '25.00'],
+    ['25.00000', -2.0, 'USD', '25.00'],
+] as [$amount, $rate, $currency, $text]) {
+    check(var_export($amount, true) . " at $rate is \"$text\" $currency" . match (true) {
+        $text === '23.09'   => ': 23.085 rounded half up, in decimal',
+        $text === '1235'    => ': at a rate of 1, rounded as well',
+        $text === '1'       => ': 1.4999999994 rounded once, never first to 8 decimals',
+        $rate <= 0          => ': a rate not more than 0 is 1',
+        default             => '',
+    }, CurrencyDecimals::converted($amount, $rate, $currency) === $text);
+}
+
+/** Order A of a store whose base currency is not the order's: its total in the base currency, at the rate given. */
+function convertedOrders(string $currency, string $total, ?string $rate, int $stateOfA = 5): array
+{
+    $orders = ordersIn($currency, $total, $stateOfA);
+
+    if ($rate !== null) {
+        $orders[ORDER_A]['currency_value'] = $rate;
+    }
+
+    return $orders;
+}
+
+foreach ([
+    'a dollar store\'s yen order: 10.00000 at 150'          => [convertedOrders('JPY', '10.00000', '150.00000000'), 'JPY', '1500'],
+    'a dollar store\'s euro order: 10.00000 at 0.9234'      => [convertedOrders('EUR', '10.00000', '0.92340000'), 'EUR', '9.23'],
+    'a yen order of 1234.00000 at a rate of 0'              => [convertedOrders('JPY', '1234.00000', '0.00000000'), 'JPY', '1234'],
+    'a yen order of 1234.00000 with no rate'                => [convertedOrders('JPY', '1234.00000', null), 'JPY', '1234'],
+    'a dollar order of 12.50000 at a rate of 1.00000000'    => [convertedOrders('USD', '12.50000', '1.00000000'), 'USD', '12.50'],
+] as $what => [$orders, $currency, $value]) {
+    $state = pay(payQuery(), ['orders' => $orders, 'http' => checkoutAnswers()]);
+    $sent  = json_decode((string) (callTo($state, 'POST', '/v2/apps/' . SANDBOX_APP . '/payments')['body'] ?? ''), true);
+    check("$what: the payment asks \"$value\" $currency", ($sent['amount'] ?? null) === ['value' => $value, 'currency' => $currency]
+        && redirectOf($state) === SESSION_URL && clean($state));
+}
+
+$converted = ['amount' => ['value' => '1500', 'currency' => 'JPY'], 'capturedAmount' => ['value' => '1500', 'currency' => 'JPY'], 'fees' => null];
+foreach ([
+    'captured "1500" JPY of the dollar store\'s yen order of 10.00000 at 150: paid'      => [$converted, 1, 'changed'],
+    'captured "10" JPY, the base currency\'s figure, of that order: unchanged'           => [['capturedAmount'
+        => ['value' => '10', 'currency' => 'JPY']] + $converted, 4, 'skipped'],
+] as $what => [$changes, $to, $result]) {
+    $state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => convertedOrders('JPY', '10.00000', '150.00000000', 4),
+        'http' => [['GET', '/payments/' . PAYMENT_ID, 200, paymentJson($changes)]]]);
+    check("$what ($result)", $state['status'] === 200 && stateOf($state, ORDER_A) === $to
+        && (json_decode($state['output'], true)['result'] ?? null) === $result && clean($state));
+}
+
+$state = webhook(signedHeaders(SANDBOX_SIGNING_SECRET, $hook), $hook, ['orders' => convertedOrders('JPY', '0.10000', '2.00000000', 4),
+    'http' => [['GET', '/payments/' . PAYMENT_ID, 200, paymentJson(['amount' => ['value' => '0', 'currency' => 'JPY'],
+        'capturedAmount' => ['value' => '0', 'currency' => 'JPY'], 'fees' => null])]]]);
+check('an order of 0.10 dollars at 2, which is no yen, is covered by no capture, not even of "0" yen: unchanged, and logged',
+    $state['status'] === 200 && stateOf($state, ORDER_A) === 4 && $state['orderWrites'] === []
+    && count(logsWith($state, 'not above zero in its currency')) >= 1);
+
+$state = pay(payQuery(), ['orders' => convertedOrders('JPY', '10.00000', '150.00000000'), 'http' => array_merge(checkoutAnswers($conflict),
+    [['GET', 'referenceId=' . ORDER_A, 200, listJson(payment(['amount' => ['value' => '1500', 'currency' => 'JPY']] + OPEN))]])]);
+check('the yen order of 10.00000 at 150, its reference holding a payment of "1500" JPY: the order\'s own, gone on with',
+    redirectOf($state) === SESSION_URL && recordOfA($state)[0] === PAYMENT_ID && clean($state));
+
+$state = buyerPage(pageQuery(), ['orders' => convertedOrders('JPY', '10.00000', '150.00000000', 4), 'http' => paymentAnswers($converted)]);
+check('its return: settled, and the page shows ¥1,500', stateOf($state, ORDER_A) === 1 && str_contains((string) (layout($state,
+    'postpayment')['confirmation_card'] ?? ''), '<p class="phrc-amt">&yen;1,500</p>') && clean($state));
+$state = request([
+    'method'    => 'onPrePayment',
+    'eventName' => 'onJ2CommercePrePayment',
+    'arguments' => [ELEMENT, ['order_id' => ORDER_A, 'orderpayment_amount' => 10.0]],
+    'orders'    => convertedOrders('JPY', '10.00000', '150.00000000'),
+    'http'      => [['GET', '/payment-profiles?currency=JPY', 200, json_encode([profile('Stripe', 'CreditCard')])],
+        ['GET', 'payment-checkout-methods', 200, '[{"checkoutMethod":"CreditCard"}]']],
+]);
+check('and its pay button says 1,500 JPY, the amount the pay action asks', str_contains((string) (layout($state, 'prepayment')['html']
+    ?? ''), ' - 1,500 JPY</a>') && clean($state));
+
+// J2Commerce's own rate, where its CurrencyHelper has orderRate() (it falls back to its currency table): a stand-in here,
+// defined in this process only, after every request above.
+eval('namespace J2Commerce\Component\J2commerce\Administrator\Helper; final class CurrencyHelper { public static float $rate = 151.0;'
+    . ' public static function orderRate(object $order): float { return self::$rate; } }');
+$rateOf = new \ReflectionMethod(\J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Extension\Paymenthood::class, 'orderRate');
+$order  = (object) ['currency_code' => 'JPY', 'currency_value' => '150.00000000'];
+check('J2Commerce\'s CurrencyHelper::orderRate(), where it is there, gives the rate', $rateOf->invoke(null, $order) === 151.0);
+\J2Commerce\Component\J2commerce\Administrator\Helper\CurrencyHelper::$rate = 0.0;
+check('and one of 0 from it leaves the order\'s own', $rateOf->invoke(null, $order) === 150.0);
 
 // ---------------------------------------------------------------------------------------------------------------------
 section('The cancel, with the proof, reads the payment first, and cancels only an order still waiting for payment');

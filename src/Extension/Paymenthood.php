@@ -40,6 +40,7 @@ use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Helper\AdminTheme;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Helper\AssetVersion;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ApiClient;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\ConnectionStore;
+use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\CurrencyDecimals;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\OrderProof;
 use J2Commerce\Plugin\J2Commerce\PaymentPaymenthood\Service\WebhookSignature;
 use Joomla\CMS\Component\ComponentHelper;
@@ -665,7 +666,6 @@ JS);
         }
 
         $orderId = (string) ($data['order_id'] ?? '');
-        $amount  = (float) ($data['orderpayment_amount'] ?? 0.0);
 
         $order = $this->loadOrder($orderId);
 
@@ -686,9 +686,8 @@ JS);
 
         $currency = strtoupper((string) ($order->currency_code ?? $order->order_currency_code ?? 'USD'));
 
-        if ($amount <= 0) {
-            $amount = (float) ($order->order_total ?? 0);
-        }
+        // The button names the amount the pay action asks, never another J2Commerce figure.
+        $amount = $this->orderAmount($order);
 
         // The tiles: the console's checkout methods, which have the icons, of only the gateways that v2 lists for the
         // order's currency. Rendered here, so they show without the page's script. None, or a list that can't be read
@@ -867,8 +866,8 @@ JS);
 
         $vars                 = new \stdClass();
         $vars->order_id       = $orderId;
-        $vars->amount         = number_format((float) ($order->order_total ?? 0), 2);
-        $vars->currency_code  = strtoupper((string) ($order->currency_code ?? 'USD'));
+        $vars->currency_code  = strtoupper((string) ($order->currency_code ?? $order->order_currency_code ?? 'USD'));
+        $vars->amount         = CurrencyDecimals::display($this->orderAmount($order), $vars->currency_code);
         $vars->date           = !empty($order->created_on) ? date('M j, Y', strtotime((string) $order->created_on)) : '';
         $vars->payment_state  = $paymentState;
         $vars->redirect_url   = $redirectUrl;
@@ -1330,7 +1329,7 @@ JS);
             $this->jsRedirect($this->buyerPageUrl($order, 'display'));
         }
 
-        $amount   = (float) ($order->order_total ?? 0);
+        $amount   = $this->orderAmount($order);
         $currency = strtoupper((string) ($order->currency_code ?? $order->order_currency_code ?? 'USD'));
 
         // Where PaymentHood sends the buyer back: the result page, with the order's proof in its address. (The events
@@ -2458,8 +2457,8 @@ JS;
         if ($status === 'captured') {
             $captured = is_array($payment['capturedAmount'] ?? null) ? $payment['capturedAmount'] : null;
             $refund   = is_array($payment['refundedAmount'] ?? null) ? $payment['refundedAmount'] : null;
-            $refunded = ApiClient::cents($refund) ?? 0;
-            $whole    = $captured !== null && ApiClient::cents($captured) !== null && $refunded >= ApiClient::cents($captured)
+            $refunded = ApiClient::minorUnits($refund) ?? 0;
+            $whole    = $captured !== null && ApiClient::minorUnits($captured) !== null && $refunded >= ApiClient::minorUnits($captured)
                 && ($refund['currency'] ?? null) === ($captured['currency'] ?? null);
             $dispute  = is_array($payment['dispute'] ?? null) ? ($payment['dispute']['status'] ?? null) : null;
 
@@ -2492,7 +2491,7 @@ JS;
         $status = $status !== '' ? $status : 'unknown';
 
         // A refund of nothing is no refund.
-        $refunded = (ApiClient::cents($payment['refundedAmount'] ?? null) ?? 0) > 0;
+        $refunded = (ApiClient::minorUnits($payment['refundedAmount'] ?? null) ?? 0) > 0;
 
         // A capture held back for none of the reasons below is said to be, so the line never reads as paid.
         $named = $refunded || in_array($payment['dispute']['status'] ?? null, ['open', 'lost'], true)
@@ -2923,17 +2922,57 @@ JS;
     }
 
     /**
-     * Whether a payment's captured amount, in the order's currency, is at least the order's total. A payment that tells
-     * no captured amount never covers it: its amount is what was asked, not what was taken.
+     * The order's total in its own currency, as v2 writes money: what the buyer is asked and shown. J2Commerce keeps an
+     * order's money in the store's base currency, with the rate to the order's currency (currency_value), so a total of
+     * 10.00 dollars at 150 is "1500" yen. Converted or not, it is rounded once, half up, to the currency's decimals, as
+     * J2Commerce shows it (a total of 1234.5 yen a tax left is "1235", 12.345 dollars "12.35").
+     */
+    private function orderAmount(object $order): string
+    {
+        return CurrencyDecimals::converted($order->order_total ?? 0, self::orderRate($order),
+            strtoupper((string) ($order->currency_code ?? $order->order_currency_code ?? '')));
+    }
+
+    /**
+     * The rate of an order's money to its currency: J2Commerce's own (CurrencyHelper::orderRate(), which falls back to
+     * its currency table) where it has one, else the order's currency_value where more than 0, else 1.
+     */
+    private static function orderRate(object $order): float
+    {
+        $helper = 'J2Commerce\Component\J2commerce\Administrator\Helper\CurrencyHelper';
+
+        try {
+            if (class_exists($helper) && method_exists($helper, 'orderRate')
+                && (new \ReflectionMethod($helper, 'orderRate'))->isStatic()) {
+                $rate = $helper::orderRate($order);
+
+                if (is_numeric($rate) && (float) $rate > 0) {
+                    return (float) $rate;
+                }
+            }
+        } catch (\Throwable) {
+            // An orderRate() of another shape than this version knows: the order's own rate.
+        }
+
+        $rate = $order->currency_value ?? null;
+
+        return is_numeric($rate) && (float) $rate > 0 ? (float) $rate : 1.0;
+    }
+
+    /**
+     * Whether a payment's captured amount, in the order's currency, is at least the order's total in it (orderAmount()),
+     * both in the currency's minor unit ("1234" of JPY covers a total of 1234.00000). A payment that tells no captured
+     * amount never covers it: its amount is what was asked, not what was taken; nor does any cover a total with a
+     * fraction its currency has no room for, which PaymentHood takes no payment of.
      */
     private function coversOrder(object $order, array $payment): bool
     {
         $captured = is_array($payment['capturedAmount'] ?? null) ? $payment['capturedAmount'] : null;
         $currency = strtoupper((string) ($order->currency_code ?? $order->order_currency_code ?? ''));
-        $cents    = ApiClient::cents($captured);
-        $total    = $cents !== null ? $this->totalOf($order) : null;
+        $paid     = ApiClient::minorUnits($captured);
+        $total    = $paid !== null ? $this->totalOf($order, $currency) : null;
 
-        return $total !== null && ($captured['currency'] ?? null) === $currency && $cents >= $total;
+        return $total !== null && ($captured['currency'] ?? null) === $currency && $paid >= $total;
     }
 
     /**
@@ -2944,28 +2983,30 @@ JS;
     {
         $amount   = is_array($payment['amount'] ?? null) ? $payment['amount'] : null;
         $currency = strtoupper((string) ($order->currency_code ?? $order->order_currency_code ?? ''));
-        $cents    = ApiClient::cents($amount);
-        $total    = $cents !== null ? $this->totalOf($order) : null;
+        $asked    = ApiClient::minorUnits($amount);
+        $total    = $asked !== null ? $this->totalOf($order, $currency) : null;
 
-        return $total !== null && ($amount['currency'] ?? null) === $currency && $cents >= $total;
+        return $total !== null && ($amount['currency'] ?? null) === $currency && $asked >= $total;
     }
 
     /**
-     * The order's total in cents, or null (logged) where it is missing, no number or not above zero: no payment covers
-     * such an order, nor is bound to it.
+     * The order's total in its own currency (orderAmount()), in that currency's minor unit ("1500" yen is 1500, 12.50
+     * dollars 1250), or null (logged) where it is missing, no number, or not above zero in that currency (0.10 dollars at
+     * 2 is no yen): no payment covers such an order, nor is bound to it.
      */
-    private function totalOf(object $order): ?int
+    private function totalOf(object $order, string $currency): ?int
     {
         $total = $order->order_total ?? null;
+        $minor = is_numeric($total) && (float) $total > 0 ? CurrencyDecimals::minorUnits($this->orderAmount($order), $currency) : null;
 
-        if (!is_numeric($total) || (float) $total <= 0) {
-            $this->log('The order\'s total is missing, no number or not above zero, so no payment covers it or is bound to it.'
-                . ' orderId=' . self::loggedOrderId((string) ($order->order_id ?? '')), Log::WARNING);
+        if ($minor === null || $minor <= 0) {
+            $this->log('The order\'s total is missing, no number or not above zero in its currency, so no payment covers it or is'
+                . ' bound to it. orderId=' . self::loggedOrderId((string) ($order->order_id ?? '')), Log::WARNING);
 
             return null;
         }
 
-        return (int) round((float) $total * 100);
+        return $minor;
     }
 
     /**
@@ -3167,7 +3208,7 @@ JS;
         array $methods,
         array $profiles,
         ?string $payUrl,
-        float $amount = 0,
+        string $amount = '',
         string $currency = '',
         string $orderId = ''
     ): string {
@@ -3292,7 +3333,9 @@ JS;
                 . '</div>';
         }
 
-        $amountLabel  = $amount > 0 ? ' - ' . htmlspecialchars(number_format($amount, 2) . ' ' . $currency, ENT_QUOTES, 'UTF-8') : '';
+        $amountLabel  = is_numeric($amount) && (float) $amount > 0
+            ? ' - ' . htmlspecialchars(CurrencyDecimals::display($amount, $currency) . ' ' . $currency, ENT_QUOTES, 'UTF-8')
+            : '';
         $safeContinue = htmlspecialchars($continueText, ENT_QUOTES, 'UTF-8') . $amountLabel;
         $safeRedirect = htmlspecialchars($redirectText, ENT_QUOTES, 'UTF-8');
         $arrowSvg     = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12h14"/><path d="m12 5 7 7-7 7"/></svg>';
@@ -3348,11 +3391,13 @@ JS;
         string $paymentState = 'pending',
         string $redirectUrl = ''
     ): string {
+        // A sign only where it names one currency; the code below the amount names every other.
         $currencySymbol = match ($currency) {
+            'USD' => '$',
             'EUR' => '&euro;',
             'GBP' => '&pound;',
             'JPY' => '&yen;',
-            default => '$',
+            default => '',
         };
 
         // The words of displayStateOf: a payment that ended unpaid, or was taken back, shows as failed.

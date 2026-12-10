@@ -281,8 +281,10 @@ final class ApiClient
      * @return array{outcome: string, payment: array|null, url: string} The outcome (REDIRECT with the session's address in
      *         url, NOT_OPEN, INACTIVE, CURRENCY, CONTACT, REFUSED or UNCERTAIN), and the order's payment where there is
      *         one of a status this version knows.
+     *
+     * @param string $amount The order's total in its own currency, as v2 writes money (Paymenthood::orderAmount()).
      */
-    public function startCheckout(object $order, float $amount, string $currency, string $returnUrl): array
+    public function startCheckout(object $order, string $amount, string $currency, string $returnUrl): array
     {
         $orderId = (string) $order->order_id;
         $request = $this->paymentRequest($order, $amount, $currency, $returnUrl);
@@ -379,10 +381,16 @@ final class ApiClient
         return in_array($payment['status'] ?? null, ['created', 'pending'], true);
     }
 
-    /** A money of v2 in cents (every currency PaymentHood takes has two decimals), or null where it is none. */
-    public static function cents(mixed $money): ?int
+    /**
+     * A money of v2 in its currency's minor unit ("1234" JPY is 1234, "12.50" USD 1250), or null where it is none: no
+     * decimal string as v2 writes one (a number, "1e3"), or written with more decimals than its currency has ("1234.00"
+     * of JPY), which PaymentHood never writes.
+     */
+    public static function minorUnits(mixed $money): ?int
     {
-        return is_array($money) && is_numeric($money['value'] ?? null) ? (int) round((float) $money['value'] * 100) : null;
+        return is_array($money) && is_string($money['currency'] ?? null)
+            ? CurrencyDecimals::minorUnits($money['value'] ?? null, $money['currency'], true)
+            : null;
     }
 
     // -----------------------------------------------------------------------
@@ -558,7 +566,7 @@ final class ApiClient
     private static function isSameMoney(mixed $money, array $other): bool
     {
         return is_array($money) && ($money['currency'] ?? null) === $other['currency']
-            && self::cents($money) !== null && self::cents($money) === self::cents($other);
+            && self::minorUnits($money) !== null && self::minorUnits($money) === self::minorUnits($other);
     }
 
     /**
@@ -566,7 +574,7 @@ final class ApiClient
      *
      * @return array<string, mixed>
      */
-    private function paymentRequest(object $order, float $amount, string $currency, string $returnUrl): array
+    private function paymentRequest(object $order, string $amount, string $currency, string $returnUrl): array
     {
         $orderId = (string) $order->order_id;
 
@@ -587,8 +595,9 @@ final class ApiClient
 
         return [
             'referenceId' => $orderId,
-            // Every currency PaymentHood takes has two decimals.
-            'amount'      => ['value' => number_format(round($amount, 2), 2, '.', ''), 'currency' => $currency],
+            // In the currency's own decimals ("1234" JPY, "12.50" USD); a fraction it has no room for is sent as it is, for
+            // PaymentHood to refuse, never rounded to another amount.
+            'amount'      => ['value' => CurrencyDecimals::format($amount, $currency), 'currency' => $currency],
             'captureMode' => 'automatic',
             'customer'    => $customer,
             'order'       => ['id' => $orderId, 'description' => 'Order ' . $orderId],
